@@ -1,0 +1,40 @@
+[package]
+name = "windnote"
+version = "0.3.0"
+license = "MIT"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rodio = { version = "0.21.1", default-features = false, features = ["playback", "mp3", "flac", "vorbis", "wav", "symphonia-aac", "symphonia-isomp4"] }
+lofty = "0.22"
+rfd = { version = "0.15", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
+tokio = { version = "1", features = ["sync", "time"] }
+futures-util = { version = "0.3", default-features = false }
+base64 = "0.22"
+fastrand = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-numerics = "0.3"
+windows = { version = "0.62", features = ["Foundation", "Media", "System", "UI_Composition_Desktop", "Win32_Foundation", "Win32_System_WinRT", "Win32_System_WinRT_Composition"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+
+[profile.dev]
+debug = 0
