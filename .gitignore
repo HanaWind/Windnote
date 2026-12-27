@@ -1,0 +1,36 @@
+# Rust / Tauri
+/target/
+/src-tauri/target/
+/src-tauri/gen/
+**/*.rs.bk
+
+# Web UI
+node_modules/
+/dist/
+/.vite/
+/coverage/
+/test-results/
+/playwright-report/
+*.tsbuildinfo
+
+# Local settings, credentials and runtime data
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+*.db
+*.db-*
+*.sqlite*
+/.local/
+
+# Editors and system files
+.idea/
+.vscode/
+.vs/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+Desktop.ini
