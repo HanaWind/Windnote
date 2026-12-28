@@ -42,17 +42,15 @@
     padding: clamp(12px, 2cqw, 22px);
     flex-direction: column;
     height: clamp(107px, 14.4cqw, 158px);
-    color: #382711;
+    color: #26232a;
     background: #ffdfaa;
     animation: arrive 440ms var(--spring) backwards;
     animation-delay: calc(var(--i) * 47ms);
   }
   .chart-27 {
-    color: #153831;
     background: #c5dcc7;
   }
   .chart-62 {
-    color: #602c26;
     background: #f3b1aa;
   }
   .picture {
@@ -61,12 +59,10 @@
     z-index: -2;
     pointer-events: none;
     background-image: url('./assets/charts.webp');
-    background-size: 100% 303%;
-    background-position: 50% calc(1% + var(--i) * 49%);
+    background-size: 100% 300%;
+    background-position: 50% calc(var(--i) * 50%);
     transform: scale(1.018);
-    transition:
-      transform 0.65s var(--spring),
-      filter 0.4s;
+    transition: transform 0.65s var(--spring);
   }
   .chart:after {
     content: '';
@@ -88,9 +84,6 @@
   .chart[aria-pressed='true'] {
     box-shadow: var(--selection-glow);
   }
-  .chart[aria-pressed='false']:not(:hover) .picture {
-    filter: saturate(0.73);
-  }
   .chart[aria-pressed='true'] .title {
     font-weight: 785;
   }
@@ -99,7 +92,6 @@
   }
   .chart:hover .picture {
     transform: scale(1.08);
-    filter: saturate(1.06);
   }
   .chart:enabled:active {
     transform: scale(0.975);

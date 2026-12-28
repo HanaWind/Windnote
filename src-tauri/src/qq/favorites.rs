@@ -13,6 +13,12 @@ const MAX_TRACKS: usize = 10000;
 #[derive(Deserialize)]
 struct ListInfo {
     mid: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    saved: bool,
+    #[serde(default)]
+    directory: bool,
     #[serde(flatten)]
     art: super::Artwork,
 }
@@ -20,6 +26,8 @@ struct ListInfo {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Batch {
+    #[serde(rename = "likesIds")]
+    likes_ids: Vec<String>,
     artwork: Vec<ListInfo>,
     membership: super::Membership,
     phase: String,
@@ -33,6 +41,11 @@ struct Batch {
 
 #[derive(Default)]
 pub(super) struct Favorites {
+    pub likes_ids: HashSet<String>,
+    pub user_directories: HashSet<String>,
+    pub created: Vec<Song>,
+    pub saved: Vec<Song>,
+    pub lists_limited: bool,
     pub artwork: std::collections::HashMap<String, super::Artwork>,
     pub membership: super::Membership,
     pub name: String,
@@ -46,10 +59,40 @@ pub(super) struct Favorites {
 
 impl Favorites {
     fn push(&mut self, packet: Batch) -> bool {
-        for mut item in packet.artwork.into_iter().take(500) {
-            if super::valid_id(&item.mid) {
+        self.likes_ids
+            .extend(packet.likes_ids.into_iter().filter(|s| {
+                s.parse::<u64>()
+                    .is_ok_and(|id| id > 0 && s == &id.to_string())
+            }));
+        for mut item in packet.artwork.into_iter().take(MAX_TRACKS) {
+            if item
+                .mid
+                .parse::<u64>()
+                .is_ok_and(|id| id > 0 && item.mid == id.to_string())
+            {
                 item.art.sanitize();
-                self.artwork.insert(item.mid, item.art);
+                if item.directory && !item.saved {
+                    self.user_directories.insert(item.mid.clone());
+                }
+                if !item.title.trim().is_empty() && item.title.len() <= 2048 {
+                    let target = if item.saved {
+                        &mut self.saved
+                    } else {
+                        &mut self.created
+                    };
+                    target.push(Song {
+                        mid: item.mid.clone(),
+                        title: item.title,
+                        ..Default::default()
+                    });
+                }
+                let art = self.artwork.entry(item.mid).or_default();
+                if art.cover.is_empty() {
+                    art.cover = item.art.cover;
+                }
+                if art.description.is_empty() {
+                    art.description = item.art.description;
+                }
             }
         }
         if packet.membership != super::Membership::Unknown {
@@ -60,6 +103,10 @@ impl Favorites {
         }
         if let Some(url) = avatar(&packet.avatar) {
             self.avatar = url;
+        }
+        if matches!(packet.phase.as_str(), "details" | "saved" | "created") {
+            self.lists_limited |= packet.limited;
+            return packet.more;
         }
         if packet.phase != "ok" {
             self.limited = true;
@@ -129,8 +176,10 @@ pub(super) fn avatar(raw: &str) -> Option<String> {
 
 async fn page(view: &Webview, request: Value) -> Option<Batch> {
     let mut response: Batch = evaluate(view, API, request).await.ok()?;
+    let mut delay = 45;
     while response.phase == "waiting" {
-        sleep(Duration::from_millis(150)).await;
+        sleep(Duration::from_millis(delay)).await;
+        delay = (delay * 2).min(240);
         response = evaluate(view, API, json!({"op":"poll"})).await.ok()?;
     }
     Some(response)
@@ -142,8 +191,10 @@ pub(super) async fn load(
     partial: bool,
     created: Option<&Song>,
     name: &str,
+    on_first: impl FnOnce(&Favorites),
 ) -> Favorites {
     let mut out = Favorites::default();
+    let mut first = Some(on_first);
     let mut request = json!({"op":"favorites","profile":true,"created":created.map(|p|p.mid.as_str()),"name":name,
         "preview":preview.iter().take(10).map(|s|s.mid.as_str()).collect::<Vec<_>>()});
     loop {
@@ -151,10 +202,37 @@ pub(super) async fn load(
             out.limited = true;
             break;
         };
-        if !out.push(batch) {
+        let more = out.push(batch);
+        if let Some(publish) = first.take()
+            && out.verified
+        {
+            publish(&out);
+        }
+        if !more {
             break;
         }
         request = json!({"op":"next"});
+    }
+    if out.verified {
+        if let Ok(Some(details)) =
+            timeout(Duration::from_secs(4), page(view, json!({"op":"details"}))).await
+            && details.phase == "details"
+        {
+            out.push(details);
+        }
+        for kind in ["saved", "created"] {
+            for _ in 0..200 {
+                let Ok(Some(batch)) =
+                    timeout(Duration::from_secs(5), page(view, json!({"op":kind}))).await
+                else {
+                    out.lists_limited = true;
+                    break;
+                };
+                if batch.phase != kind || !out.push(batch) {
+                    break;
+                }
+            }
+        }
     }
     out.merge(preview, partial);
     out

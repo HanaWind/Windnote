@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { scrollbars, scrollList } from './scroll';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
@@ -7,9 +8,7 @@
     ChevronRight,
     Search,
     Settings as Gear,
-    Gem,
     Download,
-    LockKeyhole,
     PanelsTopLeft,
     Minus,
     Square,
@@ -23,9 +22,8 @@
     Check,
     CircleAlert,
     Heart,
-    ScanQrCode,
   } from '@lucide/svelte';
-  import { api, desktop } from './bridge';
+  import { api, desktop, type QQProfile } from './bridge';
   import { trackActivity } from './activity';
   import { setMini } from './mini';
   import { t, prefs, errorText, artistName } from './i18n.svelte';
@@ -39,19 +37,21 @@
     type Route,
     type Preferences,
     canTransport,
+    favoriteMids,
     emptyPlayer,
   } from './models';
-  import { pressLight, reveal } from './motion';
+  import { afterAppearance, pressLight, reveal, still } from './motion';
   import Sidebar from './Sidebar.svelte';
   import Settings from './Settings.svelte';
   import Collection from './Collection.svelte';
+  import AudioInfo from './AudioInfo.svelte';
   import Online from './Online.svelte';
   import Modal from './Modal.svelte';
   import Player from './Player.svelte';
   import Cover from './Cover.svelte';
   import TrackMenu from './TrackMenu.svelte';
   import { type MenuTarget, type More, type Quality, qualities, asTrack } from './models';
-  import Avatar from './Avatar.svelte';
+  import AccountCard from './AccountCard.svelte';
   import { readBookmarks, playlistId, type Bookmark } from './models';
 
   const emptyCloud: LibrarySync = {
@@ -70,34 +70,23 @@
   let account = $state(''),
     syncing = $state(false),
     loginOpen = $state(false);
-  let p = $state<Playback>({ ...emptyPlayer });
+  // Native playback events replace immutable snapshots. A deep proxy here
+  // would allocate a reactive signal per ID when the queue is opened.
+  let p = $state.raw<Playback>({ ...emptyPlayer });
   let remoteQueue = $state.raw<Track[]>([]);
+  let likedIds = $derived(favoriteMids(data, cloud.favorites));
   let trackIndex = $derived.by(() => {
-    const local = new Map(data.tracks.map((item) => [item.id, item]));
-    const liked = new Set([
-      ...data.tracks.filter((item) => item.liked).map((item) => item.mid),
-      ...cloud.favorites.map((item) => item.mid),
-    ]);
-    for (const item of remoteQueue) if (!local.has(item.id)) local.set(item.id, item);
-    for (const [id, item] of local) if (item.mid) local.set(id, { ...item, liked: liked.has(item.mid) });
-    return local;
+    const index = new Map<number, Track>();
+    function add(item: Track) {
+      const liked = item.mid ? likedIds.has(item.mid) : item.liked;
+      index.set(item.id, liked === item.liked ? item : { ...item, liked });
+    }
+    for (const item of data.tracks) add(item);
+    for (const item of remoteQueue) if (!index.has(item.id)) add(item);
+    return index;
   });
-  let queue = $derived(p.queue.map((id) => trackIndex.get(id)).filter((track): track is Track => !!track));
   let current = $derived(trackIndex.get(p.queue[p.index]));
   let bookmarks = $state<Bookmark[]>(readBookmarks(localStorage.getItem('qq-lists') || '[]'));
-  async function pinList(id: string, title: string) {
-    const saved = bookmarks.some((link) => link.id === id);
-    const next = saved
-      ? bookmarks.filter((link) => link.id !== id)
-      : [...bookmarks, { id, name: title.trim().slice(0, 150) }];
-    try {
-      if (desktop) await api.saveBookmarks(next);
-      else localStorage.setItem('qq-lists', JSON.stringify(next));
-      bookmarks = next;
-    } catch {
-      report('dbFailed');
-    }
-  }
   let routes = $state<Route[]>([{ view: 'home', chart: '26' }]);
   let cursor = $state(0);
   let route = $derived(routes[cursor]);
@@ -105,7 +94,9 @@
     search: HTMLInputElement;
   let menu = $state.raw<MenuTarget>();
   let quality = $state(false),
-    drawer = $state<'queue' | 'lyrics' | null>(null);
+    expanded = $state(false),
+    queueOpen = $state(false);
+  let collapsed = $state(false);
   let mini = $state(false),
     resizing = $state(false),
     drop = $state(false);
@@ -116,7 +107,9 @@
   let scanning = $state(false),
     chooser = $state(false),
     progress = $state(0);
-  let modal = $state<'link' | 'download' | 'create' | 'more' | 'delete' | 'forget' | 'logout' | null>(null);
+  let modal = $state<
+    'link' | 'download' | 'create' | 'more' | 'delete' | 'forget' | 'logout' | 'info' | null
+  >(null);
   let chosen = $state<Track | undefined>(),
     name = $state(''),
     problem = $state(''),
@@ -136,8 +129,7 @@
     if (mini || modal || loginOpen) return;
     const anchor = e.currentTarget as HTMLElement;
     const rect = anchor.getBoundingClientRect();
-    const atPointer =
-      e instanceof MouseEvent && e.type === 'contextmenu' && (e.clientX > 0 || e.clientY > 0);
+    const atPointer = e instanceof MouseEvent && e.type === 'contextmenu' && (e.clientX > 0 || e.clientY > 0);
     quality = false;
     menu = {
       item,
@@ -152,7 +144,7 @@
     const { item, rows } = menu;
     menu = undefined;
     if (key === 'play') {
-      if (drawer === 'queue')
+      if (queueOpen)
         send(
           item.id === current?.id ? { type: 'toggle' } : { type: 'jump', index: p.queue.indexOf(item.id) },
         );
@@ -164,7 +156,12 @@
       notify(t(key === 'next' ? 'queuedNext' : 'queued'));
     }
     if (key === 'list') show('more', item);
+    if (key === 'reveal' && !item.mid) void api.revealFile(item.id).catch(report);
     if (key === 'like') void favorite(item);
+    if (key === 'info' && !item.mid) {
+      chosen = item;
+      modal = 'info';
+    }
     if (key === 'forget') show('forget', item);
     if (key === 'remove' && route.view === 'playlist') void changeList(route.id, item, false);
     if (key === 'download') void download(item);
@@ -208,7 +205,6 @@
   }
   function selectQuality(quality: Quality) {
     if (!current?.mid || p.buffering || !p.availableQualities.includes(quality)) return;
-    prefs.quality = quality;
     if (p.actualQuality !== quality) send({ type: 'quality', quality });
   }
   function notify(msg: string, error = false) {
@@ -241,7 +237,6 @@
     root.dataset.dark = String(prefs.theme === 'dark' || (prefs.theme === 'system' && systemDark));
     root.dataset.glass = String(prefs.glass);
     root.style.setProperty('--blur', prefs.blur * 0.48 + 'px');
-    root.style.setProperty('--glass-alpha', 43 + prefs.blur * 0.27 + '%');
     root.dataset.motion = prefs.motion;
     root.dataset.accent = prefs.accent;
     if (configured && desktop) {
@@ -250,7 +245,15 @@
       const before = saved;
       saved = next;
       saving = saving
-        .then(() => api.configure(next))
+        .then(async () => {
+          // A transparent old snapshot still needs its desktop sample until
+          // the circular reveal has completely covered it.
+          if (!next.glass) {
+            if (before.glass) await afterAppearance();
+            if (saved.glass) return;
+          }
+          await api.configure(next);
+        })
         .catch((error) => {
           if (saved === next) {
             saved = before;
@@ -262,7 +265,8 @@
   });
 
   function closePanels() {
-    drawer = null;
+    expanded = false;
+    queueOpen = false;
     menu = undefined;
     quality = false;
   }
@@ -275,7 +279,7 @@
     query = next.view === 'search' ? next.q : '';
   }
   function move(step: number) {
-    if (drawer || menu || quality) {
+    if (expanded || queueOpen || menu || quality) {
       closePanels();
       return;
     }
@@ -322,11 +326,17 @@
       login(() => play(item, rows, force));
       return;
     }
-    const all = rows.filter((track) => track.id !== 0);
-    const index = all.findIndex((track) => track.id === item.id);
+    const ids: number[] = [];
+    const online: Track[] = [];
+    for (const track of rows) {
+      if (!track.id) continue;
+      ids.push(track.id);
+      if (track.mid) online.push(track);
+    }
+    const index = ids.indexOf(item.id);
     if (index < 0) return;
-    remoteQueue = all.filter((track) => !!track.mid);
-    send({ type: 'play', ids: all.map((track) => track.id), index });
+    remoteQueue = online;
+    send({ type: 'play', ids, index });
   }
   async function favorite(item: Track) {
     try {
@@ -354,6 +364,7 @@
     loginOpen = true;
   }
   function expired() {
+    api.resetCatalog();
     generation++;
     syncing = false;
     account = '';
@@ -364,7 +375,7 @@
     const seq = ++generation;
     try {
       syncing = true;
-      const fresh = await api.sync();
+      const fresh = await api.sync(seq);
       if (seq !== generation) return;
       cloud = fresh;
       if (fresh.name) account = fresh.name;
@@ -383,8 +394,13 @@
       if (seq === generation) syncing = false;
     }
   }
-  async function signedIn(user: string) {
-    account = user || t('accountName');
+  function setAccount(user: QQProfile) {
+    api.resetCatalog();
+    account = user.name || t('accountName');
+    cloud = { ...emptyCloud, name: user.name, avatar: user.avatar, membership: user.membership };
+  }
+  async function signedIn(user: QQProfile) {
+    setAccount(user);
     loginOpen = false;
     const action = pending;
     pending = undefined;
@@ -396,6 +412,7 @@
     generation++;
     syncing = false;
     await api.logout();
+    api.resetCatalog();
     cloud = emptyCloud;
     account = '';
     pending = undefined;
@@ -476,8 +493,7 @@
     if (result.added + result.updated > 0) go({ view: 'local' });
     const { added, updated, skipped, filtered } = result;
     notify(
-      (result.cancelled ? t('cancelled') + ' · ' : '') +
-        t('scanDone', { added, updated, skipped, filtered }),
+      (result.cancelled ? t('cancelled') + ' · ' : '') + t('scanDone', { added, updated, skipped, filtered }),
     );
   }
   async function addFolder() {
@@ -495,14 +511,64 @@
       chooser = false;
     }
   }
+  let shell: HTMLElement;
+  function dockBox() {
+    return shell.querySelector<HTMLElement>('footer.dock')?.getBoundingClientRect();
+  }
+  function settleDock(before: DOMRect | undefined) {
+    const bar = shell.querySelector<HTMLElement>('footer.dock');
+    if (!bar || !before || still() || document.hidden) return;
+    const after = bar.getBoundingClientRect();
+    const offsetX = (before.left + before.right - after.left - after.right) / 2;
+    const offsetY = (before.top + before.bottom - after.top - after.bottom) / 2;
+    bar.animate(
+      [
+        {
+          transform:
+            'translate(' + offsetX + 'px,' + offsetY + 'px) scaleX(' + before.width / after.width + ')',
+          opacity: 0.76,
+        },
+        { transform: 'none', opacity: 1 },
+      ],
+      { duration: prefs.motion === 'calm' ? 110 : 205, easing: 'cubic-bezier(.2,.85,.3,1)' },
+    );
+  }
   async function switchMode() {
     if (resizing || modal || loginOpen) return;
+    const target = !mini;
     resizing = true;
     closePanels();
     try {
-      if (desktop) await setMini(!mini);
-      mini = !mini;
+      if (target && !still() && !document.hidden) {
+        const outgoing = shell.querySelector('.workspace')?.animate(
+          [
+            { opacity: 1, transform: 'none' },
+            { opacity: 0, transform: 'translateY(9px) scale(.98)' },
+          ],
+          { duration: 115, easing: 'ease-in', fill: 'both' },
+        );
+        await outgoing?.finished;
+        const previous = dockBox();
+        mini = true;
+        await tick();
+        settleDock(previous);
+        outgoing?.cancel();
+      }
+      if (desktop) await setMini(target);
+      const previous = !target ? dockBox() : undefined;
+      mini = target;
+      await tick();
+      if (!target) settleDock(previous);
+      if (!target && !still())
+        shell.querySelector('.workspace')?.animate(
+          [
+            { opacity: 0, transform: 'translateY(10px) scale(.98)' },
+            { opacity: 1, transform: 'none' },
+          ],
+          { duration: 210, easing: 'ease-out' },
+        );
     } catch (e) {
+      mini = !target;
       report(e);
     } finally {
       resizing = false;
@@ -526,7 +592,9 @@
     )
       return;
     if (e.key === 'Escape') {
-      if (menu || quality || drawer) closePanels();
+      if (quality) quality = false;
+      else if (queueOpen) queueOpen = false;
+      else if (expanded) expanded = false;
       else if (mini) void switchMode();
       else if (route.view === 'search') move(-1);
       else {
@@ -566,18 +634,19 @@
   }
   onMount(() => {
     const scheme = matchMedia('(prefers-color-scheme: dark)');
-    let sizeTimer: number | undefined;
+    let shapeFrame = 0;
     function windowShape() {
       if (!desktop) return;
-      window.clearTimeout(sizeTimer);
-      sizeTimer = window.setTimeout(() => {
+      if (shapeFrame) return;
+      shapeFrame = requestAnimationFrame(() => {
+        shapeFrame = 0;
         void getCurrentWindow()
           .isMaximized()
           .then((value) => {
             if (!ended) document.documentElement.toggleAttribute('data-maximized', value);
           })
           .catch(() => {});
-      }, 70);
+      });
     }
     const system = () => (systemDark = scheme.matches);
     const visible = () => {
@@ -588,7 +657,10 @@
     window.addEventListener('resize', windowShape);
     windowShape();
     document.addEventListener('visibilitychange', visible);
-    if (desktop) off.push(trackActivity(window, (idle) => void api.memoryIdle(idle).catch(() => {})));
+    const activity = desktop
+      ? trackActivity(window, (idle) => void api.memoryIdle(idle).catch(() => {}))
+      : null;
+    if (activity) off.push(activity);
     scheme.addEventListener('change', system);
     async function begin() {
       if (!desktop) {
@@ -596,6 +668,29 @@
         return;
       }
       const subs = await Promise.all([
+        listen<number>('volume', ({ payload }) => {
+          if (p.volume !== payload) p = { ...p, volume: payload };
+        }),
+        listen<
+          Pick<LibrarySync, 'name' | 'avatar' | 'membership' | 'favorites'> & {
+            sequence: number;
+            total: number;
+          }
+        >('qq-preview', ({ payload: batch }) => {
+          if (batch.sequence !== generation || !syncing || !account) return;
+          if (batch.name) account = batch.name;
+          cloud = {
+            ...cloud,
+            name: batch.name || cloud.name,
+            avatar: batch.avatar || cloud.avatar,
+            membership: batch.membership === 'unknown' ? cloud.membership : batch.membership,
+            ...(!cloud.favorites.length && {
+              favorites: batch.favorites,
+              favoritesTotal: batch.total,
+              favoritesLimited: true,
+            }),
+          };
+        }),
         listen<Playback>('playback', ({ payload }) => {
           const restored = payload.restored;
           if (
@@ -606,10 +701,14 @@
             remoteQueue = [...remoteQueue, asTrack(restored, false)];
           }
           if (!payload.queue.length) remoteQueue = [];
+          // Give WebView2 an opportunity to release idle UI buffers as the
+          // provider starts. The first interaction restores the normal target.
+          if (payload.buffering && (payload.queue[payload.index] ?? 0) < 0 && !p.buffering)
+            activity?.release();
           p = payload;
         }),
         listen<{ id: number; seconds: number }>('progress', ({ payload }) => {
-          if (payload.id === p.queue[p.index]) p.position = payload.seconds;
+          if (payload.id === p.queue[p.index]) p = { ...p, position: payload.seconds };
         }),
         listen<string>('player-error', ({ payload }) => {
           if (payload === 'qqSignIn') expired();
@@ -638,15 +737,19 @@
         return;
       }
       off.push(...subs);
-      const settings = await api.preferences();
-      bookmarks = await api.bookmarks(bookmarks);
+      const [settings, pins] = await Promise.all([api.preferences(), api.bookmarks(bookmarks)]);
+      bookmarks = pins;
       saved = settings;
       Object.assign(prefs, settings);
       configured = true;
-      await reload();
-      await api.play({ type: 'sync' });
-      if (await api.resume()) {
-        account = t('accountName');
+      const epoch = generation;
+      const [, session] = await Promise.all([
+        reload().catch(report),
+        api.resume(),
+        api.play({ type: 'sync' }).catch(report),
+      ]);
+      if (session && epoch === generation && !account && !loginOpen && !ended) {
+        setAccount(session);
         await sync(true);
       }
     }
@@ -657,7 +760,7 @@
     return () => {
       ended = true;
       window.removeEventListener('resize', windowShape);
-      window.clearTimeout(sizeTimer);
+      cancelAnimationFrame(shapeFrame);
       window.clearTimeout(toasting);
       off.forEach((f) => f());
       document.removeEventListener('visibilitychange', visible);
@@ -673,9 +776,52 @@
     if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
   }}
 />
-<div class={['shell', { mini }]} {@attach pressLight}>
-  <div class="workspace" hidden={mini}>
+<div
+  class={['shell', { mini, resizing, collapsed }]}
+  bind:this={shell}
+  {@attach pressLight}
+  {@attach scrollbars}
+>
+  {#snippet controls()}
+    <div class="window-buttons">
+      <button class="icon" title={t('mini')} aria-label={t('mini')} onclick={switchMode}>
+        <PanelsTopLeft size={16} />
+      </button>
+      <button
+        class="icon"
+        title={t('minimize')}
+        aria-label={t('minimize')}
+        onclick={() => windowAction('minimize')}
+      >
+        <Minus size={16} />
+      </button>
+      <button
+        class="icon"
+        title={t('maximize')}
+        aria-label={t('maximize')}
+        onclick={() => windowAction('toggleMaximize')}
+      >
+        <Square size={13} />
+      </button>
+      <button
+        class="icon close"
+        title={t('hide')}
+        aria-label={t('hide')}
+        onclick={() => windowAction('close')}
+      >
+        <X size={17} />
+      </button>
+    </div>
+  {/snippet}
+  {#if expanded && current && !mini}<div class="full-controls" data-tauri-drag-region>
+      {@render controls()}
+    </div>{/if}
+  <div class="workspace" hidden={mini} inert={expanded && !!current}>
     <Sidebar
+      {collapsed}
+      toggleSidebar={() => {
+        collapsed = !collapsed;
+      }}
       {route}
       {bookmarks}
       {data}
@@ -683,7 +829,29 @@
       {go}
       create={() => show('create')}
       openLink={() => show('link')}
-    />
+    >
+      {#snippet footer()}<div class="account-strip">
+          <AccountCard
+            {collapsed}
+            {account}
+            {cloud}
+            {syncing}
+            login={() => login()}
+            logout={() => show('logout')}
+            sync={() => sync()}
+          />
+          <button
+            data-no-bloom
+            class="icon gear"
+            title={t('settings')}
+            aria-label={t('settings')}
+            aria-pressed={route.view === 'settings'}
+            onclick={() => go({ view: 'settings' })}
+          >
+            <Gear size={19} />
+          </button>
+        </div>{/snippet}
+    </Sidebar>
     <div class="page">
       <header class="top" data-tauri-drag-region>
         <div class="nav-controls">
@@ -691,7 +859,7 @@
             class="icon"
             title={t('back')}
             aria-label={t('back')}
-            disabled={cursor === 0 && !drawer}
+            disabled={cursor === 0 && !expanded && !queueOpen}
             onclick={() => move(-1)}
           >
             <ChevronLeft size={19} />
@@ -708,6 +876,11 @@
         </div>
         <form
           class="search"
+          onpointerleave={(event) => {
+            if (event.pointerType === 'mouse' && event.currentTarget.contains(document.activeElement)) {
+              (document.activeElement as HTMLElement)?.blur();
+            }
+          }}
           role="search"
           onsubmit={(e) => {
             e.preventDefault();
@@ -740,64 +913,7 @@
           {/if}
         </form>
         <div class="grow" data-tauri-drag-region></div>
-        <button
-          class="user"
-          aria-label={account || t('login')}
-          title={account || t('login')}
-          onclick={() => (account ? go({ view: 'settings' }) : login())}
-        >
-          {#if account}<Avatar url={cloud.avatar} name={cloud.name} size={28} />{:else}<span
-              class="user-icon"
-            >
-              <ScanQrCode size={17} />
-            </span>{/if}
-          <span class="ellipsis">{account || t('login')}</span>
-          {#if account && (cloud.membership === 'super' || cloud.membership === 'green')}<span
-              class={['badge', cloud.membership]}
-              title={t(cloud.membership)}
-            >
-              <Gem size={14} />{cloud.membership === 'super' ? 'SVIP' : 'VIP'}
-            </span>{/if}
-        </button>
-        <button
-          class={['icon', 'gear', { active: route.view === 'settings' }]}
-          title={t('settings')}
-          aria-label={t('settings')}
-          aria-pressed={route.view === 'settings'}
-          onclick={() => go({ view: 'settings' })}
-        >
-          <Gear size={19} />
-        </button>
-        <i class="split"></i>
-        <div class="window-buttons">
-          <button class="icon" title={t('mini')} aria-label={t('mini')} onclick={switchMode}>
-            <PanelsTopLeft size={16} />
-          </button>
-          <button
-            class="icon"
-            title={t('minimize')}
-            aria-label={t('minimize')}
-            onclick={() => windowAction('minimize')}
-          >
-            <Minus size={16} />
-          </button>
-          <button
-            class="icon"
-            title={t('maximize')}
-            aria-label={t('maximize')}
-            onclick={() => windowAction('toggleMaximize')}
-          >
-            <Square size={13} />
-          </button>
-          <button
-            class="icon close"
-            title={t('hide')}
-            aria-label={t('hide')}
-            onclick={() => windowAction('close')}
-          >
-            <X size={17} />
-          </button>
-        </div>
+        {@render controls()}
       </header>
       <main>
         {#key route.view}
@@ -807,21 +923,18 @@
                 {account}
                 avatar={cloud.avatar}
                 busy={syncing}
-                player={p}
-                online={!!current?.mid}
                 login={() => login()}
                 sync={() => sync()}
                 logout={() => show('logout')}
                 membership={cloud.membership}
-                {selectQuality}
               />
             {:else if configured || !desktop}
               <Collection
+                obscured={mini || expanded}
                 {route}
-                {bookmarks}
-                {pinList}
                 {data}
                 {cloud}
+                {likedIds}
                 {account}
                 {expired}
                 {p}
@@ -847,7 +960,7 @@
   <Player
     player={p}
     track={current}
-    {queue}
+    {trackIndex}
     {more}
     membership={cloud.membership}
     {selectQuality}
@@ -855,7 +968,8 @@
     {favorite}
     {mini}
     restore={switchMode}
-    bind:drawer
+    bind:expanded
+    bind:queueOpen
     bind:quality
   />
   {#if menu}
@@ -864,7 +978,7 @@
       playing={current?.id === menu.item.id && (p.playing || p.buffering)}
       active={current?.id === menu.item.id}
       queued={p.queue.includes(menu.item.id)}
-      inList={route.view === 'playlist' && drawer !== 'queue'}
+      inList={route.view === 'playlist' && !queueOpen}
       action={menuAction}
       close={() => (menu = undefined)}
     />
@@ -910,6 +1024,8 @@
       }}
       {signedIn}
     />
+  {:else if modal === 'info' && chosen}
+    <AudioInfo id={chosen.id} {close} />
   {:else if modal === 'download' && chosen}
     <Modal title={t('downloadQuality')} {close}>
       <div class="flex summary">
@@ -925,9 +1041,7 @@
             disabled={checking || !offers.includes(q)}
             onclick={() => saveDownload(q)}
           >
-            <span class="grow">{t(q)}</span>{#if offers.includes(q)}<Download
-                size={16}
-              />{:else}<LockKeyhole size={15} />{/if}
+            <span class="grow">{t(q)}</span>{#if offers.includes(q)}<Download size={16} />{/if}
           </button>{/each}
       </div>
       {#if checking}<small class="flex"><LoaderCircle class="loader" size={15} />{t('checking')}</small>
@@ -977,12 +1091,10 @@
           </button>
         </div>
 
-        <div class="picker">
+        <div class="picker" {@attach scrollList}>
           <button onclick={() => show('create', track)}><Plus size={17} />{t('addPlaylist')}</button>
           {#each data.playlists as item (item.id)}
-            {const id = $derived(
-              track.mid ? data.tracks.find((row) => row.mid === track.mid)?.id : track.id,
-            )}
+            {const id = $derived(track.mid ? data.tracks.find((row) => row.mid === track.mid)?.id : track.id)}
             {const has = $derived(item.tracks.includes(id || 0))}
             <button disabled={working || has} onclick={() => changeList(item.id, track, true)}>
               <ListMusic size={17} /><span class="ellipsis grow">{item.name}</span>{#if has}<Check
@@ -992,7 +1104,7 @@
           {/each}
         </div>
         {#if listId !== null || !track.mid}
-          <div class="danger-actions">
+          <div class="danger-actions" {@attach scrollList}>
             {#if listId !== null}<button
                 disabled={working}
                 onclick={() => listId && changeList(listId, track, false)}
@@ -1068,11 +1180,11 @@
     flex-direction: column;
     height: 100%;
     width: 100%;
-    gap: 12px;
-    padding: 0 12px 12px;
+
     border-radius: 18px;
     clip-path: inset(0 round 18px);
     background:
+      url('./assets/grain.png') repeat,
       radial-gradient(ellipse at 5% 0%, color-mix(in srgb, var(--p3) 22%, transparent), transparent 55%),
       radial-gradient(ellipse at 12% 100%, color-mix(in srgb, var(--p1) 20%, transparent), transparent 48%),
       linear-gradient(155deg, var(--sidebar), var(--ground));
@@ -1090,36 +1202,71 @@
     clip-path: inset(0 round 20px);
     border-radius: 20px;
   }
+  .shell.resizing {
+    pointer-events: none;
+  }
+  .shell.resizing.mini {
+    background: linear-gradient(140deg, var(--ground), var(--sidebar));
+    justify-content: flex-end;
+  }
+  .shell.resizing.mini :global(.dock) {
+    max-height: 84px;
+    max-width: max(460px, calc(100% - var(--side) - 12px));
+    align-self: center;
+  }
   :global([data-glass='true']) .shell:not(.mini) {
     background:
+      url('./assets/grain.png') repeat,
       radial-gradient(ellipse at 0 10%, color-mix(in srgb, var(--p3) 33%, transparent), transparent 56%),
       radial-gradient(ellipse at 86% 100%, color-mix(in srgb, var(--p1) 22%, transparent), transparent 58%),
       linear-gradient(140deg, var(--ground), var(--sidebar));
   }
-  :global([data-glass='true']) .page {
-    backdrop-filter: blur(var(--blur)) saturate(1.15);
+  .workspace[inert] {
+    visibility: hidden;
   }
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    font-size: 10px;
-    font-weight: 720;
-    color: #14754f;
+  .full-controls {
+    position: absolute;
+    top: 18px;
+    right: 10px;
+    z-index: 7;
   }
-  .badge.super {
-    color: #925516;
+  .shell.collapsed {
+    --side: 76px;
   }
-  :global([data-dark='true']) .badge {
-    color: #83e0ae;
+  .account-strip {
+    position: relative;
+    height: var(--dock-space);
+    flex: none;
+    box-shadow: inset 0 1px var(--line);
   }
-  :global([data-dark='true']) .badge.super {
-    color: #ffca86;
+  .account-strip .gear {
+    position: absolute;
+    top: calc(50% - 18px);
+    right: 0;
+    transition:
+      top 320ms var(--ease),
+      right 320ms var(--ease),
+      background-color var(--tap),
+      color var(--tap);
   }
-  .gear :global(svg) {
+  .collapsed .account-strip .gear {
+    top: calc(50% + 3px);
+    right: calc(50% - 18px);
+  }
+  button.gear:enabled:active {
+    transform: none;
+  }
+  button.gear :global(svg) {
+    transform-origin: center;
+    transform-box: fill-box;
     transition: transform var(--follow);
   }
-  .gear:hover :global(svg) {
+  button.icon.gear:hover:enabled {
+    color: var(--accent-ink);
+    background: var(--tint);
+    box-shadow: inset 0 0 0 1px var(--ring);
+  }
+  button.icon.gear:hover:enabled :global(svg) {
     transform: rotate(30deg);
   }
   .export {
@@ -1143,12 +1290,18 @@
   .workspace:not([hidden]) {
     display: grid;
     grid-template-columns: var(--side) minmax(0, 1fr);
+    transition: grid-template-columns 320ms var(--ease);
     min-height: 0;
-    flex: 1;
-    margin: 0 -12px 0 -12px;
+    position: absolute;
+    inset: 0;
+    grid-template-rows: minmax(0, 1fr);
   }
   .page {
-    background: var(--sheet);
+    margin-bottom: var(--dock-space);
+    /* A low-alpha dither tile paints into the sheet, with no screen-size overlay. */
+    background:
+      url('./assets/grain.png') repeat,
+      var(--sheet);
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -1182,16 +1335,23 @@
     display: flex;
     align-items: center;
     gap: 2px;
-    width: clamp(260px, 31vw, 455px);
-    height: 39px;
-    padding: 0 6px;
-    border-radius: 30px;
-    background: var(--hover);
+    width: 40px;
+    min-width: 40px;
+    overflow: hidden;
+    height: 40px;
+    padding: 0 4px;
+    border-radius: 20px;
     transition:
+      width 275ms var(--ease),
       background-color var(--tap),
       box-shadow var(--tap);
   }
+  .search:is(:hover, :focus-within) {
+    width: clamp(260px, 31vw, 455px);
+    background: var(--hover);
+  }
   .search button {
+    flex: none;
     width: 32px;
     height: 32px;
     color: var(--muted);
@@ -1203,35 +1363,19 @@
       0 4px 14px var(--shade);
   }
   .search input {
+    opacity: 0;
+    min-width: 0;
+    transition: opacity 130ms var(--ease);
     flex: 1;
     outline: none;
     font-size: 13px;
   }
+  .search:is(:hover, :focus-within) input {
+    opacity: 1;
+    transition-delay: 80ms;
+  }
   .top > .grow {
     height: 100%;
-  }
-  .user {
-    gap: 8px;
-    color: var(--ink);
-    height: 37px;
-    max-width: 178px;
-    padding: 0 12px 0 5px;
-    font-size: 13px;
-    font-weight: 500;
-    border-radius: 24px;
-    background: var(--hover);
-  }
-  .user:hover {
-    background: var(--rail);
-  }
-  .user-icon {
-    display: grid;
-    place-items: center;
-    width: 27px;
-    height: 27px;
-    border-radius: 50%;
-    background: var(--surface);
-    color: var(--ink);
   }
   .window-buttons button {
     height: 34px;
@@ -1242,12 +1386,7 @@
     background: #ce3741;
     color: white;
   }
-  .split {
-    width: 1px;
-    height: 18px;
-    background: var(--line);
-    margin: 0 1px;
-  }
+
   main {
     min-height: 0;
     flex: 1;
@@ -1360,29 +1499,14 @@
       gap: 5px;
     }
     .search {
-      min-width: 175px;
       flex-shrink: 1;
     }
-    .user {
-      max-width: 150px;
-    }
+
     .window-buttons button {
       width: 32px;
     }
   }
-  @media (max-width: 830px) {
-    .user {
-      padding-right: 5px;
-    }
-    .user .ellipsis {
-      display: none;
-    }
-  }
   @media (max-height: 655px) {
-    .shell:not(.mini) {
-      gap: 9px;
-      padding-bottom: 9px;
-    }
     .top {
       height: 57px;
     }

@@ -53,7 +53,11 @@
         !!first(
           '.top_login__cover,.top_login__avatar,.profile__name,.profile__tit,.mod_profile:not(.mod_profile_unlogin),.profile__cover',
         )));
-  const ready = document.readyState === 'complete';
+  // Images and tracking pixels can still be pending after the app hydrates.
+  const ready =
+    document.readyState === 'complete' ||
+    (document.readyState === 'interactive' &&
+      (profileNav || !!modal || !!first('.songlist__item,.playlist__item')));
   // Look only at the signed-in account's badge, never an upsell or a song tag.
   const membership = () => {
     if (!user || !inProfile) return 'unknown';
@@ -111,8 +115,8 @@
     ).filter(shown);
   const tabs = {
     favorites: /^(我喜欢|喜欢的歌曲|我喜欢的歌曲|喜欢)$/,
-    created: /^(我创建的歌单|创建的歌单|自建歌单|我创建)$/,
-    collected: /^(我收藏的歌单|收藏的歌单|我收藏)$/,
+    created: /^(我创建的歌单|创建的歌单|自建歌单|我创建|自建|我创建的)$/,
+    collected: /^(我收藏的歌单|收藏的歌单|我收藏|收藏歌单|收藏|我收藏的)$/,
     song: /^(单曲|歌曲)$/,
     playlist: /^歌单$/,
     album: /^专辑$/,
@@ -132,10 +136,29 @@
     if (link.matches('[aria-selected=true],[class*=current],[class*=active]')) return true;
     return click(link.closest('a,[role=tab]') || link);
   }
-  const next = first(
-    '.mod_page_nav .next,.mod_page_nav [title="下一页"],.page_nav__item--next,.js_pageindex_next,[aria-label="下一页"]',
-  );
+  const currentPage =
+    Number(
+      label(
+        first(
+          '.mod_page_nav .current,.page_nav__item--current,.mod_page_nav strong,.mod_page_nav [aria-current=page]',
+        ),
+      ),
+    ) || 1;
+  const next =
+    first(
+      '.mod_page_nav .next,.mod_page_nav [title="下一页"],.page_nav__item--next,.js_pageindex_next,[aria-label="下一页"],.mod_page_nav .page_nav__next,.mod_page_nav .next_page',
+    ) ||
+    all('.mod_page_nav a,.mod_page_nav button').find(
+      (link) => shown(link) && Number(label(link)) === currentPage + 1,
+    );
   if (request.op === 'next') return click(next);
+  if (request.op === 'jumpPage') {
+    return click(
+      all('.mod_page_nav a,.mod_page_nav button').find(
+        (link) => shown(link) && Number(label(link)) === request.page,
+      ),
+    );
+  }
   const duration = (row) => {
     const parts = label(one('.songlist__time,.songlist__other', row)).match(/\d{1,3}:\d{2}(?::\d{2})?/);
     return parts ? parts[0].split(':').reduce((t, n) => t * 60 + Number(n), 0) : 0;
@@ -178,8 +201,7 @@
   }
   function collections(kind) {
     const type = kind === 'album' ? 'albumDetail' : kind === 'singer' ? 'singer' : 'playlist';
-    const scope =
-      first('.mod_profile_cont,.mod_profile_main,.profile_cont,.mod_search_result,.main') || document;
+    const scope = first('.mod_profile_main,.mod_search_result,.main') || document;
     const nodes = all('a[href*="/' + type + '/"]', scope)
       .filter(shown)
       .filter((link) => !link.closest('.songlist__item,.mod_header,.mod_footer,.mod_search_other'));
@@ -220,8 +242,7 @@
         : undefined,
     hasMore: !!next && !next.matches('[disabled],[aria-disabled=true],[class*=disabled]'),
     limited: !!first('.mod_client_guide,.client_guide__btn,.mod_more .mod_btn,.mod_client_guide__btn'),
-    currentPage:
-      Number(label(first('.mod_page_nav .current,.page_nav__item--current,.mod_page_nav strong'))) || 1,
+    currentPage,
     available: ['favorites', 'created', 'collected', 'song', 'playlist', 'album', 'singer'].filter((k) =>
       tab(k),
     ),

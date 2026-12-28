@@ -26,13 +26,15 @@ use tokio::{
 
 const SCRIPT: &str = include_str!("download.js");
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct Offer {
     ready: bool,
     login: bool,
     options: Vec<Quality>,
     opened: bool,
     submitted: bool,
+    needs_confirmation: bool,
+    client_only: bool,
 }
 struct Dialog(Webview);
 impl Drop for Dialog {
@@ -103,6 +105,9 @@ async fn offers(view: &Webview, mid: &str) -> Result<Vec<Quality>> {
         }
         if !check.options.is_empty() {
             return Ok(check.options);
+        }
+        if check.client_only && opened.is_none() {
+            return Err("downloadClientOnly".into());
         }
         if check.opened {
             opened = Some(Instant::now());
@@ -205,6 +210,8 @@ pub async fn qq_download(
                 .map_err(|_| "qqUnavailable")?,
             );
             view.0.hide().map_err(|_| "qqUnavailable")?;
+            super::session::suppress_art(&view.0);
+            crate::desktop::webview_memory(&view.0, true);
             let options = offers(&view.0, &song.mid).await?;
             let Some(quality) = quality else {
                 return Ok(options);
@@ -221,6 +228,25 @@ pub async fn qq_download(
             .await?;
             if !confirm.submitted {
                 return Err("downloadUnavailable".into());
+            }
+            // Radios sometimes initiate an export immediately. Only try a
+            // separate confirmation if no download has taken the permit.
+            if confirm.needs_confirmation {
+                for _ in 0..6 {
+                    sleep(Duration::from_millis(150)).await;
+                    if permit.lock().map_err(|_| "downloadUnavailable")?.is_none() {
+                        break;
+                    }
+                    let step: Offer = evaluate(
+                        &view.0,
+                        SCRIPT,
+                        json!({"op":"confirm","quality":quality,"mid":song.mid}),
+                    )
+                    .await?;
+                    if step.submitted || step.login {
+                        break;
+                    }
+                }
             }
             match timeout(Duration::from_secs(9), rx.recv()).await {
                 Ok(Some(None)) => (),

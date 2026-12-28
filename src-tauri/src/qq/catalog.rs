@@ -34,11 +34,126 @@ fn text(v: &Value) -> String {
     v.as_str()
         .unwrap_or_default()
         .trim()
+        .replace("<em class=\"keyword\">", "")
+        .replace("<em>", "")
+        .replace("</em>", "")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
+}
+
+fn field(data: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .map(|key| text(&data[key]))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+fn search_type(kind: Kind) -> Result<(u8, &'static str)> {
+    match kind {
+        Kind::Song => Ok((0, "song")),
+        Kind::Singer => Ok((1, "singer")),
+        Kind::Album => Ok((2, "album")),
+        Kind::Playlist => Ok((3, "songlist")),
+        _ => Err("invalidQuery".into()),
+    }
+}
+
+const SEARCH_SIZE: usize = 30;
+const SEARCH: &str = "music.search.SearchCgiService";
+
+// Only request a page of public catalogue metadata. Smartbox suggestions are
+// incomplete and must not be used as a cursor into the ranked search results.
+pub(super) async fn search(client: &Client, kind: Kind, keyword: &str, page: u16) -> Result<Page> {
+    let (category, _) = search_type(kind)?;
+    let data = get(client.post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+        .timeout(std::time::Duration::from_secs(4))
+        .json(&json!({(SEARCH):{
+            "module":SEARCH,"method":"DoSearchForQQMusicDesktop",
+            "param":{"query":keyword, "search_type":category, "page_num":page, "num_per_page":SEARCH_SIZE}
+        }}))).await?;
+    parse_search(&data[SEARCH], kind, page)
+}
+
+fn parse_search(reply: &Value, kind: Kind, page: u16) -> Result<Page> {
+    if reply["code"] != 0 {
+        return Err("qqUnavailable".into());
+    }
+    let data = &reply["data"];
+    if data["meta"]["is_filter"].as_i64().is_some_and(|n| n < 0)
+        || data["meta"]["is_filter"]
+            .as_str()
+            .is_some_and(|s| s.starts_with('-'))
+    {
+        return Err("qqUnavailable".into());
+    }
+    let (_, group) = search_type(kind)?;
+    let rows = data["body"][group]["list"].as_array().ok_or("qqFormat")?;
+    let mut items = if kind == Kind::Song {
+        tracks(rows)
+    } else {
+        rows.iter()
+            .filter_map(|row| {
+                let (mid, title, artist) = match kind {
+                    Kind::Album => (
+                        field(row, &["albumMID", "albumMid", "mid", "albummid"]),
+                        field(row, &["albumName", "name", "title"]),
+                        artists(&row["singer_list"]),
+                    ),
+                    Kind::Singer => (
+                        field(row, &["singerMID", "singerMid", "mid", "singer_mid"]),
+                        field(row, &["singerName", "name", "title", "singer_name"]),
+                        String::new(),
+                    ),
+                    Kind::Playlist => (
+                        number(&row["dissid"])
+                            .or_else(|| number(&row["tid"]))
+                            .filter(|&id| id > 0)?
+                            .to_string(),
+                        field(row, &["dissname", "title", "name"]),
+                        field(&row["creator"], &["name", "nick"]),
+                    ),
+                    _ => return None,
+                };
+                let mut art = super::Artwork {
+                    cover: field(row, &["imgurl", "avatar", "picurl", "cover"]),
+                    description: field(row, &["introduction", "desc"]),
+                };
+                art.sanitize();
+                let item = Song {
+                    album_mid: if kind == Kind::Album {
+                        mid.clone()
+                    } else {
+                        String::new()
+                    },
+                    mid,
+                    title,
+                    artist,
+                    art: (!art.cover.is_empty() || !art.description.is_empty())
+                        .then(|| Box::new(art)),
+                    ..Default::default()
+                };
+                item.validate().ok().map(|_| item)
+            })
+            .collect()
+    };
+    if items.is_empty() && (page == 1 || !rows.is_empty()) {
+        return Err("qqFormat".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|s| seen.insert(s.mid.clone()));
+    let meta = &data["meta"];
+    let more = number(&meta["nextpage"]).is_some_and(|n| n > 0)
+        || number(&meta["sum"]).map_or(rows.len() >= SEARCH_SIZE, |n| {
+            n > u64::from(page) * SEARCH_SIZE as u64
+        });
+    Ok(Page {
+        has_more: page < 200 && !items.is_empty() && more,
+        items,
+        ..Default::default()
+    })
 }
 
 fn suggestions(data: &Value, kind: Kind) -> Result<Page> {
@@ -103,7 +218,7 @@ pub(super) async fn suggest(client: &Client, kind: Kind, keyword: &str) -> Resul
             // Enrichment is best-effort and must not erase usable search results.
             if let Ok(detail) = get(client
                 .get("https://u.y.qq.com/cgi-bin/musicu.fcg")
-                .timeout(std::time::Duration::from_secs(4))
+                .timeout(std::time::Duration::from_millis(900))
                 .query(&[("data", extra.to_string())]))
             .await
                 && let Some(rows) = detail["info"]["data"]["tracks"].as_array()
@@ -252,20 +367,24 @@ fn parse_playlist(data: &Value, offset: usize) -> Result<Page> {
     })
 }
 
+fn artists(data: &Value) -> String {
+    data.as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| field(v, &["name", "singerName", "singer_name"]))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn tracks(rows: &[Value]) -> Vec<Song> {
     rows.iter()
         .filter_map(|s| {
             let album_mid = text(&s["album"]["mid"]);
             let song = Song {
                 mid: text(&s["mid"]),
-                title: text(&s["title"]),
-                artist: s["singer"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|x| text(&x["name"]))
-                    .collect::<Vec<_>>()
-                    .join(" / "),
+                title: field(s, &["title", "name"]),
+                artist: artists(&s["singer"]),
                 album: text(&s["album"]["name"]),
                 album_mid: if valid_id(&album_mid) {
                     album_mid
@@ -325,6 +444,29 @@ pub(super) async fn playlist(client: &Client, id: &str, page: u16) -> Result<Pag
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_reads_complete_pages_and_rejects_filtered_previews() {
+        let mut reply = json!({"code":0,"data":{"meta":{"sum":61},"body":{
+            "song":{"list":[{"mid":"a","name":"<em>A</em>"},{"mid":"b","title":"B"},{"mid":"b","title":"duplicate"}]},
+            "album":{"list":[{"albumName":"Record","albumMID":"alb"}]},
+            "singer":{"list":[{"name":"Name","mid":"art"}]},
+            "songlist":{"list":[{"dissid":521,"dissname":"List"}]}
+        }}});
+        let page = parse_search(&reply, Kind::Song, 1).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].title, "A");
+        assert!(page.has_more);
+        assert!(!parse_search(&reply, Kind::Song, 3).unwrap().has_more);
+        for (kind, id) in [
+            (Kind::Album, "alb"),
+            (Kind::Playlist, "521"),
+            (Kind::Singer, "art"),
+        ] {
+            assert_eq!(parse_search(&reply, kind, 1).unwrap().items[0].mid, id);
+        }
+        reply["data"]["meta"]["is_filter"] = json!(-2);
+        assert!(parse_search(&reply, Kind::Song, 1).is_err());
+    }
     #[test]
     fn sidebar_shows_metadata_only_for_successful_lists() {
         let data = json!({

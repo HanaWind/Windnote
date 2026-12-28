@@ -25,6 +25,18 @@ function monitor(t) {
   return { calls, event, show, focus, dispose, tick: (ms) => t.mock.timers.tick(ms) };
 }
 
+test('overlapping online startup hints are released on first interaction', (t) => {
+  const { calls, event, dispose, show, tick } = monitor(t);
+  dispose.release();
+  dispose.release();
+  tick(32000);
+  assert.deepEqual(calls, [true]);
+  event('wheel');
+  show(false);
+  dispose.release();
+  assert.deepEqual(calls, [true, false]);
+});
+
 test('idle memory hints follow user activity without one IPC per pointer event', (t) => {
   const { calls, event, tick } = monitor(t);
   tick(20_000);

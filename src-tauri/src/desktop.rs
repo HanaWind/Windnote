@@ -8,6 +8,8 @@ pub fn main_window(app: &App, migrate: bool) -> tauri::Result<()> {
     let config = &app.config().app.windows[0];
     let builder = tauri::WebviewWindowBuilder::from_config(app, config)?;
     #[cfg(windows)]
+    let builder = builder.window_classname(crate::instance::class(&app.config().identifier));
+    #[cfg(windows)]
     let builder = if !migrate
         && tauri::webview_version()
             .ok()
@@ -22,15 +24,24 @@ pub fn main_window(app: &App, migrate: bool) -> tauri::Result<()> {
     } else {
         builder
     };
-    builder.build()?;
+    let _main = builder.build()?;
+    #[cfg(windows)]
+    {
+        let handle = app.handle().clone();
+        crate::instance::listen(_main.hwnd()?.0, move || show(&handle))?;
+    }
     Ok(())
 }
 
 pub(crate) fn show(app: &AppHandle) {
     if let Some(window) = app.get_window("main") {
         set_background(&window, false);
-        let _ = window.show();
-        let _ = window.unminimize();
+        if !window.is_visible().unwrap_or(false) {
+            let _ = window.show();
+        }
+        if window.is_minimized().unwrap_or(true) {
+            let _ = window.unminimize();
+        }
         let _ = window.set_focus();
     }
 }
@@ -39,14 +50,41 @@ pub(crate) fn show(app: &AppHandle) {
 pub(crate) struct Transport {
     pub(crate) enabled: std::sync::atomic::AtomicBool,
     pub(crate) playing: std::sync::atomic::AtomicBool,
+    #[cfg(windows)]
+    pub(crate) track: std::sync::Mutex<Option<(String, String)>>,
+    #[cfg(windows)]
+    pub(crate) volume: std::sync::atomic::AtomicU8,
+    #[cfg(windows)]
+    pub(crate) audible: std::sync::atomic::AtomicU8,
+    #[cfg(windows)]
+    pub(crate) open: std::sync::atomic::AtomicBool,
 }
-fn tray(app: &App) -> tauri::Result<()> {
-    let Some(icon) = app.default_window_icon() else {
-        return Ok(());
-    };
-    app.manage(Transport::default());
+
+#[cfg(windows)]
+pub(crate) fn update_volume(app: &AppHandle, value: f32) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+    let percent = (value.clamp(0., 1.) * 100.).round() as u8;
+    if let Some(state) = app.try_state::<Transport>()
+        && state.volume.swap(percent, AcqRel) != percent
+    {
+        if percent != 0 {
+            state.audible.store(percent, Release);
+        }
+        if state.open.load(Acquire) {
+            let _ = app.run_on_main_thread(crate::tray::refresh);
+        }
+    }
+}
+fn tray(app: &AppHandle) -> tauri::Result<()> {
+    // Supply a small, high-contrast notification icon independently of the
+    // executable's large application icon and the optional bundle icon.
+    let logo = image::load_from_memory(include_bytes!("../icons/icon.png"))
+        .expect("bundled Windnote icon")
+        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    let icon = tauri::image::Image::new_owned(logo.into_raw(), 32, 32);
     let builder = TrayIconBuilder::with_id("windnote")
-        .icon(icon.clone())
+        .icon(icon)
         .tooltip("Windnote")
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -94,6 +132,39 @@ fn tray(app: &App) -> tauri::Result<()> {
     Ok(())
 }
 
+// The tray library retains a handle even when Explorer rejected NIM_ADD.
+// A successful NIM_MODIFY confirms registration even for an overflow icon,
+// where Shell_NotifyIconGetRect can legitimately return no position.
+pub(crate) fn ensure_tray(app: &AppHandle) -> bool {
+    #[cfg(windows)]
+    let title = app
+        .state::<Transport>()
+        .track
+        .lock()
+        .ok()
+        .and_then(|t| {
+            t.as_ref()
+                .map(|(name, artist)| format!("{name} · {artist}"))
+        })
+        .unwrap_or_else(|| "Windnote".into());
+    #[cfg(not(windows))]
+    let title = String::from("Windnote");
+    let title: String = title.chars().filter(|c| !c.is_control()).take(60).collect();
+    if let Some(existing) = app.tray_by_id("windnote") {
+        if existing.set_tooltip(Some(&title)).is_ok() {
+            return true;
+        }
+        drop(existing);
+        drop(app.remove_tray_by_id("windnote"));
+    }
+    if let Err(err) = tray(app) {
+        eprintln!("托盘不可用：{err}");
+        return false;
+    }
+    app.tray_by_id("windnote")
+        .is_some_and(|icon| icon.set_tooltip(Some(&title)).is_ok())
+}
+
 #[tauri::command]
 pub fn hide(window: tauri::Window) -> Result<(), String> {
     window.hide().map_err(|_| "failure".to_string())?;
@@ -119,6 +190,12 @@ pub fn memory_idle(window: tauri::Window, idle: bool) {
 }
 
 fn memory_target(window: &tauri::Window, hidden: bool) {
+    if let Some(main) = window.get_webview("main") {
+        webview_memory(&main, hidden);
+    }
+}
+
+pub(crate) fn webview_memory(view: &tauri::Webview, low: bool) {
     #[cfg(windows)]
     {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -126,17 +203,14 @@ fn memory_target(window: &tauri::Window, hidden: bool) {
             COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL as NORMAL, ICoreWebView2_19,
         };
         use windows::core::Interface;
-        let Some(main) = window.get_webview("main") else {
-            return;
-        };
-        let _ = main.with_webview(move |webview| {
+        let _ = view.with_webview(move |webview| {
             // SAFETY: Tauri runs this closure on the WebView's UI thread. The controller
             // is live here. Older WebView2 builds simply skip this optional hint.
             unsafe {
                 if let Ok(view) = webview.controller().CoreWebView2()
                     && let Ok(v19) = view.cast::<ICoreWebView2_19>()
                 {
-                    let _ = v19.SetMemoryUsageTargetLevel(if hidden { LOW } else { NORMAL });
+                    let _ = v19.SetMemoryUsageTargetLevel(if low { LOW } else { NORMAL });
                 }
             }
         });
@@ -144,14 +218,36 @@ fn memory_target(window: &tauri::Window, hidden: bool) {
 }
 
 pub fn install(app: &App) {
-    if let Err(err) = tray(app) {
-        eprintln!("托盘不可用：{err}");
+    app.manage(Transport::default());
+    let registered = ensure_tray(app.handle());
+    #[cfg(windows)]
+    if !registered {
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            for delay in [400, 1200, 3000, 8000, 15000] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                let app = handle.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if handle
+                    .run_on_main_thread(move || {
+                        let _ = tx.send(ensure_tray(&app));
+                    })
+                    .is_err()
+                    || rx.await.unwrap_or(true)
+                {
+                    break;
+                }
+            }
+        });
     }
+    #[cfg(not(windows))]
+    let _ = registered;
     #[cfg(windows)]
     if let Some(window) = app.get_window("main") {
         crate::tray::frameless(&window);
         let prefs = crate::preferences::Preferences::read(&app.state::<crate::library::Database>());
         crate::glass::set(&window, prefs.glass, prefs.blur);
+        crate::glass::transitions(&window, prefs.motion);
     }
     #[cfg(windows)]
     if let Some(window) = app.get_webview_window("main") {
@@ -171,6 +267,10 @@ pub fn update(app: &AppHandle, track: Option<(String, String)>, playing: bool) {
             use std::sync::atomic::Ordering::Release;
             state.enabled.store(track.is_some(), Release);
             state.playing.store(playing, Release);
+            #[cfg(windows)]
+            if let Ok(mut current) = state.track.lock() {
+                current.clone_from(&track);
+            }
             #[cfg(windows)]
             crate::tray::refresh();
         }

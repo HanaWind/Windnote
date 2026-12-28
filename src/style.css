@@ -133,7 +133,8 @@
   --tap: 140ms var(--ease);
   --pad: clamp(21px, 2.3vw, 38px);
   --player: 88px;
-  --side: clamp(196px, 18.45vw, 245px);
+  --side: clamp(178px, 16.45vw, 216px);
+  --dock-space: calc(var(--player) + 24px);
   color-scheme: light;
   color: var(--ink);
 }
@@ -167,9 +168,10 @@
   --float: 0 9px 52px #0007, inset 0 0 0 1px var(--edge);
 }
 :root[data-glass='true'] {
+  --glass-alpha: 50%;
   --ground: color-mix(in srgb, var(--base) var(--glass-alpha, 56%), transparent);
   --sidebar: color-mix(in srgb, var(--tint-base) var(--glass-alpha, 56%), transparent);
-  --sheet: color-mix(in srgb, var(--tint-base) calc(var(--glass-alpha, 56%) + 14%), transparent);
+  --sheet: color-mix(in srgb, var(--tint-base) var(--glass-alpha, 49%), transparent);
   --bar: color-mix(in srgb, var(--menu) calc(var(--glass-alpha, 56%) + 13%), transparent);
   --tile: color-mix(in srgb, var(--surface) 56%, transparent);
 }
@@ -179,8 +181,44 @@
 }
 * {
   box-sizing: border-box;
-  scrollbar-width: thin;
-  scrollbar-color: var(--rail) transparent;
+}
+/* Chromium does not animate the thumb pseudo-element itself. Animate its
+   inherited color on the scroll host, keeping the hit box and gutter stable. */
+@property --scroll-ink {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+[data-scrollbar] {
+  transition: --scroll-ink 240ms ease-out;
+}
+[data-scrollbar='shown'] {
+  --scroll-ink: color-mix(in srgb, var(--muted) 45%, transparent);
+  transition-duration: 115ms;
+}
+::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-ink, transparent);
+  border-radius: 99px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+@media (forced-colors: active) {
+  ::-webkit-scrollbar-thumb {
+    background-color: ButtonText;
+  }
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 html,
 body,
@@ -325,6 +363,45 @@ button.icon:hover:enabled > svg {
 .liked {
   color: var(--heart);
 }
+/* The two transparent snapshots must cover disjoint areas. Stacking them
+   would double the glass tint until the old snapshot is removed. */
+@property --wave-cut {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0px;
+}
+:root[data-changing] {
+  view-transition-name: none;
+}
+:root[data-changing] .shell {
+  view-transition-name: appearance;
+}
+:root[data-changing] * {
+  transition: none !important;
+}
+:root[data-changing]::view-transition-group(appearance) {
+  animation: theme-cut 480ms var(--ease) both;
+}
+:root[data-changing][data-motion='calm']::view-transition-group(appearance) {
+  animation-duration: 230ms;
+}
+:root[data-changing]::view-transition-old(appearance),
+:root[data-changing]::view-transition-new(appearance) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+:root[data-changing]::view-transition-old(appearance) {
+  mask-image: radial-gradient(circle at var(--origin), transparent var(--wave-cut), #000 var(--wave-cut));
+}
+:root[data-changing]::view-transition-new(appearance) {
+  clip-path: circle(var(--wave-cut) at var(--origin));
+}
+@keyframes theme-cut {
+  to {
+    --wave-cut: var(--radius);
+  }
+}
+
 .danger {
   color: var(--negative);
 }
@@ -407,8 +484,34 @@ small {
   border: 1px solid var(--edge);
   box-shadow: var(--float);
   border-radius: 26px;
-  backdrop-filter: blur(32px) saturate(140%);
   overflow: hidden;
+}
+/* Ease the tangent on broad inner corners. Keep the outer and mini window
+   silhouettes circular so the WebView and native composition clip coincide. */
+@supports (corner-shape: superellipse(1.25)) {
+  :is(.panel, .page, .settings .block, .playlist, .nav-link, .indicator, .actions-menu) {
+    corner-shape: superellipse(1.25);
+  }
+}
+/* Keep the login surface opaque. Other floating panels use the same
+   material as the track menu and sample only the area behind the panel. */
+@supports (backdrop-filter: blur(1px)) {
+  @media (forced-colors: none) {
+    :root[data-glass='true'] .panel:not(.wide) {
+      background: color-mix(in srgb, var(--menu) 85%, transparent);
+      backdrop-filter: blur(var(--blur)) saturate(1.2);
+    }
+    :root[data-glass='true'] .panel.account-card {
+      background: color-mix(in srgb, var(--menu) 66%, transparent);
+      backdrop-filter: blur(max(10px, var(--blur))) saturate(1.35);
+    }
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    :root[data-glass='true'] .panel:not(.wide) {
+      background: var(--menu);
+      backdrop-filter: none;
+    }
+  }
 }
 .press-glow {
   position: absolute;
@@ -449,15 +552,6 @@ small {
     transform: scale(1);
   }
 }
-@keyframes bars {
-  0%,
-  100% {
-    transform: scaleY(0.32);
-  }
-  50% {
-    transform: scaleY(1);
-  }
-}
 :root[data-motion='off'] *,
 :root[data-motion='off'] *::after,
 :root[data-motion='off'] *::before {
@@ -484,7 +578,7 @@ small {
 }
 @media (max-width: 930px) {
   :root {
-    --side: 78px;
+    --side: 166px;
     --pad: 20px;
   }
 }

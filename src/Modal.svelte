@@ -4,6 +4,7 @@
   import { X } from '@lucide/svelte';
   import { t } from './i18n.svelte';
   import { still } from './motion';
+  import { scrollList } from './scroll';
   let {
     title,
     close,
@@ -38,6 +39,7 @@
 </script>
 
 <dialog
+  {@attach scrollList}
   class={['panel', { wide }]}
   aria-label={title}
   bind:this={dialog}
@@ -62,6 +64,7 @@
     max-width: calc(100vw - 30px);
     max-height: calc(100vh - 26px);
     overflow: auto;
+    overscroll-behavior: contain;
     animation: dialog-in 340ms var(--spring);
   }
   dialog.panel.wide {
@@ -83,10 +86,15 @@
     color: #211f1b;
   }
   dialog::backdrop {
-    background: var(--scrim);
-    backdrop-filter: blur(6px);
-    animation: appear 190ms var(--ease);
+    background: transparent;
   }
+  @media (max-width: 420px), (max-height: 460px) {
+    dialog.panel:not(.wide) {
+      padding: 15px 17px 17px;
+      border-radius: 20px;
+    }
+  }
+
   @keyframes dialog-in {
     from {
       transform: translateY(16px) scale(0.94);

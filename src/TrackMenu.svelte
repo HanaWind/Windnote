@@ -1,10 +1,13 @@
 <script lang="ts">
   import { tick, onMount } from 'svelte';
+  import { scrollList } from './scroll';
   import {
     Play,
     Pause,
     ListEnd,
     ListPlus,
+    FileAudio,
+    FolderOpen,
     Heart,
     Download,
     ListMinus,
@@ -91,6 +94,7 @@
 ></button>
 <div
   class="actions-menu"
+  {@attach scrollList}
   role="menu"
   aria-label={t('songMenu')}
   bind:this={menu}
@@ -132,6 +136,12 @@
   {#if item.mid}<button role="menuitem" onclick={() => action('download')}>
       <Download size={16} /><span class="grow">{t('download')}</span><ChevronRight size={14} />
     </button>{/if}
+  {#if !item.mid}
+    <button role="menuitem" onclick={() => action('info')}><FileAudio size={16} />{t('audioInfo')}</button>
+    <button role="menuitem" onclick={() => action('reveal')}>
+      <FolderOpen size={16} />{t('revealFile')}
+    </button>
+  {/if}
   {#if inList || !item.mid}<hr />{/if}
   {#if inList}<button role="menuitem" onclick={() => action('remove')}>
       <ListMinus size={16} />{t('removeFromList')}

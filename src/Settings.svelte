@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { scrollList } from './scroll';
   import {
     Languages,
     Palette,
@@ -16,43 +17,33 @@
     Moon,
     Monitor,
     Layers2,
-    LockKeyhole,
+    HardDrive,
+    Trash2,
+    LoaderCircle,
   } from '@lucide/svelte';
-  import { t, prefs } from './i18n.svelte';
-  import {
-    qualities,
-    qualityEnabled,
-    type Quality,
-    type Playback,
-    type Membership,
-    type Accent,
-  } from './models';
-  import DurationFilter from './DurationFilter.svelte';
+  import { changeAppearance } from './motion';
+  import { onDestroy, onMount } from 'svelte';
+  import { api, desktop } from './bridge';
+  import { t, prefs, errorText } from './i18n.svelte';
+  import { qualities, type Membership, type Accent } from './models';
   import Segments from './Segments.svelte';
   import Avatar from './Avatar.svelte';
-  import logo from '../src-tauri/icons/windnote.svg';
   let {
     account,
     avatar,
     busy,
-    player,
-    online,
     membership,
     login,
     sync,
     logout,
-    selectQuality,
   }: {
     account: string;
     avatar: string;
     busy: boolean;
-    player: Playback;
-    online: boolean;
     membership: Membership;
     login: () => void;
     sync: () => void;
     logout: () => void;
-    selectQuality: (q: Quality) => void;
   } = $props();
   const accents: Accent[] = ['space', 'glow', 'north', 'cold'];
   const themes = [
@@ -61,17 +52,60 @@
     { id: 'system', icon: Monitor },
   ] as const;
   const names = { space: 'Soft Space', glow: 'Under Glow', north: 'North Glow', cold: 'Cold Front' };
+  const durations = { noFilter: 0, thirtySeconds: 30, sixtySeconds: 60 } as const;
   let blurValue = $state(prefs.blur);
+  let frame = 0;
+  function previewBlur(value: number) {
+    blurValue = value;
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (desktop && prefs.glass) void api.previewBlur(blurValue).catch(() => {});
+    });
+  }
+  function commitBlur() {
+    if (frame && desktop && prefs.glass && blurValue === prefs.blur) {
+      void api.previewBlur(blurValue).catch(() => {});
+    }
+    cancelAnimationFrame(frame);
+    frame = 0;
+    prefs.blur = blurValue;
+  }
+  onDestroy(commitBlur);
+  let bytes = $state<number | null>(null);
+  let operation = $state<'read' | 'clear' | null>(null);
+  let cacheError = $state<unknown>();
+  let cleared = $state(false);
+  async function updateCache(action: 'read' | 'clear') {
+    if (operation) return;
+    operation = action;
+    cacheError = undefined;
+    cleared = false;
+    try {
+      bytes = await (action === 'clear' ? api.clearCache() : api.cacheSize());
+      cleared = action === 'clear';
+    } catch (error) {
+      cacheError = error;
+    } finally {
+      operation = null;
+    }
+  }
+  function formatCache(value: number) {
+    if (value < 1024) return value + ' B';
+    const step = Math.min(Math.floor(Math.log2(value) / 10), 3);
+    return (value / 1024 ** step).toFixed(1) + ' ' + ['B', 'KiB', 'MiB', 'GiB'][step];
+  }
+  onMount(() => {
+    if (desktop) void updateCache('read');
+  });
 </script>
 
 <section class="settings">
-  <header class="flex">
+  <header>
     <h1>{t('settings')}</h1>
-    <div class="grow"></div>
-    <span class="version"><img src={logo} alt="" />Windnote 0.3.0</span>
   </header>
-  <div class="scroll">
-    <div class="block">
+  <div class="scroll" {@attach scrollList}>
+    <div class="block user-block">
       <div class="setting profile">
         {#if account}<Avatar url={avatar} name={account} size={43} />{:else}<div class="circle">
             <UserRound size={20} />
@@ -82,10 +116,18 @@
           </small>
         </div>
         {#if account}
-          <button class="pill" disabled={busy} onclick={sync}>
-            <RefreshCw size={16} class={busy ? 'loader' : ''} />{t('sync')}
-          </button>
-          <button class="pill" onclick={logout}><LogOut size={16} />{t('signOut')}</button>
+          <span class="action">
+            <button class="icon" aria-label={t('sync')} disabled={busy} onclick={sync}>
+              <RefreshCw size={17} class={busy ? 'loader' : ''} />
+            </button>
+            <span role="tooltip">{t('sync')}</span>
+          </span>
+          <span class="action">
+            <button class="icon danger" aria-label={t('signOut')} onclick={logout}>
+              <LogOut size={17} />
+            </button>
+            <span role="tooltip">{t('signOut')}</span>
+          </span>
         {:else}
           <button class="pill main" onclick={login}><ScanQrCode size={16} />{t('scan')}</button>
         {/if}
@@ -93,13 +135,18 @@
     </div>
     <h3>{t('look')}</h3>
     <div class="block">
-      <div class="samples" role="group" aria-label={t('accent')}>
+      <div class="samples" data-no-bloom role="group" aria-label={t('accent')}>
         {#each accents as name}
           <button
             class="choice"
             data-accent={name}
             aria-pressed={prefs.accent === name}
-            onclick={() => (prefs.accent = name)}
+            onclick={() => {
+              if (prefs.accent !== name)
+                changeAppearance(() => {
+                  prefs.accent = name;
+                });
+            }}
             aria-label={t(name)}
             title={names[name]}
           >
@@ -112,9 +159,17 @@
       </div>
       <div class="setting">
         <Palette size={18} /><span class="grow">{t('theme')}</span>
-        <div class="options theme-options">
+        <div class="options theme-options" data-no-bloom>
           {#each themes as { id, icon: Icon }}
-            <button aria-pressed={prefs.theme === id} onclick={() => (prefs.theme = id)}>
+            <button
+              aria-pressed={prefs.theme === id}
+              onclick={() => {
+                if (prefs.theme !== id)
+                  changeAppearance(() => {
+                    prefs.theme = id;
+                  });
+              }}
+            >
               <Icon size={15} />{t(id)}
             </button>
           {/each}
@@ -122,12 +177,18 @@
       </div>
       <div class="setting">
         <Layers2 size={18} /><span class="grow">{t('finish')}</span>
-        <div class="selection">
+        <div class="selection" data-no-bloom>
           <Segments
             label={t('finish')}
             value={prefs.glass ? 'glass' : 'plain'}
             options={['plain', 'glass']}
-            onchange={(v) => (prefs.glass = v === 'glass')}
+            onchange={(v) => {
+              if (prefs.glass !== (v === 'glass'))
+                changeAppearance(async () => {
+                  prefs.glass = v === 'glass';
+                  if (desktop && prefs.glass) await api.previewBlur(prefs.blur).catch(() => {});
+                });
+            }}
           />
         </div>
       </div>
@@ -141,14 +202,10 @@
               max="100"
               step="1"
               aria-label={t('blur')}
-              bind:value={blurValue}
-              oninput={(e) => {
-                const value = e.currentTarget.valueAsNumber;
-                document.documentElement.style.setProperty('--blur', value * 0.48 + 'px');
-                document.documentElement.style.setProperty('--glass-alpha', 36 + value * 0.32 + '%');
-              }}
-              onchange={() => (prefs.blur = blurValue)}
-              onpointercancel={() => (prefs.blur = blurValue)}
+              value={blurValue}
+              oninput={(e) => previewBlur(e.currentTarget.valueAsNumber)}
+              onchange={commitBlur}
+              onpointercancel={commitBlur}
             />
             <output>{blurValue}%</output>
           </div>
@@ -192,31 +249,80 @@
         </div>
       </div>
       <div class="setting">
-        <AudioLines size={19} /><span class="grow">{t('quality')}</span>
-        <div class="options qualities" role="group" aria-label={t('quality')}>
-          {#each qualities as level}
-            {const enabled = $derived(qualityEnabled(player, online, level))}
-            <button
-              disabled={!enabled}
-              title={enabled
-                ? t(level)
-                : t(online ? 'qualityLocked' : player.queue.length ? 'localQuality' : 'noSelection')}
-              aria-pressed={online && player.actualQuality === level}
-              onclick={() => selectQuality(level)}
-            >
-              {#if !enabled}<LockKeyhole size={12} />{/if}{t(level)}
-            </button>
-          {/each}
+        <AudioLines size={19} /><span class="grow" title={t('preferFromNext')}>
+          {t('preferredQuality')}
+        </span>
+        <div class="selection qualities" title={t('preferFromNext')}>
+          <Segments
+            label={t('preferredQuality')}
+            value={prefs.quality}
+            options={qualities}
+            onchange={(v) => (prefs.quality = v)}
+          />
         </div>
       </div>
       <div class="setting">
-        <Timer size={19} /><span class="grow">{t('minDuration')}</span><DurationFilter />
+        <Timer size={19} /><span class="grow" title={t('minNote')}>{t('minDuration')}</span>
+        <div class="selection lengths" title={t('minNote')}>
+          <Segments
+            label={t('minDuration')}
+            value={prefs.minSeconds === 60
+              ? 'sixtySeconds'
+              : prefs.minSeconds === 30
+                ? 'thirtySeconds'
+                : 'noFilter'}
+            options={['noFilter', 'thirtySeconds', 'sixtySeconds']}
+            onchange={(v) => (prefs.minSeconds = durations[v])}
+          />
+        </div>
+      </div>
+    </div>
+    <h3>{t('storage')}</h3>
+    <div class="block">
+      <div class="setting cache">
+        <HardDrive size={19} />
+        <span class="grow">{t('playbackCache')}</span>
+        <div class="flex tools">
+          <output class={['numbers', { danger: !!cacheError }]} aria-live="polite">
+            {#if cacheError}{errorText(cacheError)}
+            {:else}{#if cleared}<Check size={14} aria-label={t('cacheCleared')} />{/if}
+              {bytes == null ? '—' : formatCache(bytes)}{/if}
+          </output>
+          <button
+            class="icon"
+            title={t('refresh')}
+            aria-label={t('refresh')}
+            disabled={!!operation}
+            onclick={() => updateCache('read')}
+          >
+            <RefreshCw size={15} class={operation === 'read' ? 'loader' : ''} />
+          </button>
+          <button class="pill" disabled={!!operation || !bytes} onclick={() => updateCache('clear')}>
+            {#if operation === 'clear'}<LoaderCircle size={15} class="loader" />{t('cacheClearing')}
+            {:else}<Trash2 size={15} />{t('clearCache')}{/if}
+          </button>
+        </div>
       </div>
     </div>
   </div>
 </section>
 
 <style>
+  .cache output.danger {
+    color: var(--negative);
+    white-space: normal;
+  }
+  .cache .tools {
+    min-width: 0;
+    gap: 6px;
+  }
+  .cache output {
+    width: auto;
+    color: var(--accent-ink);
+  }
+  .cache .pill:hover:enabled {
+    color: var(--negative);
+  }
   .settings {
     height: 100%;
     display: flex;
@@ -224,16 +330,6 @@
   }
   header {
     padding: 2px 0 17px;
-  }
-  .version {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .version img {
-    height: 20px;
   }
   .scroll {
     overflow-y: auto;
@@ -263,7 +359,46 @@
   .samples + .setting {
     border-top: 1px solid var(--line);
   }
+  .block.user-block {
+    overflow: visible;
+  }
+  .action {
+    position: relative;
+  }
+  .action .danger:hover {
+    color: var(--negative);
+    background: color-mix(in srgb, var(--negative) 12%, transparent);
+  }
+  .action [role='tooltip'] {
+    display: block;
+    position: absolute;
+    z-index: 2;
+    right: 0;
+    top: calc(100% + 6px);
+    width: max-content;
+    pointer-events: none;
+    padding: 7px 12px;
+    border-radius: 12px;
+    color: var(--ink);
+    font-size: 12px;
+    box-shadow: var(--raised);
+    background: var(--menu);
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(-4px);
+    transition:
+      opacity 150ms ease,
+      transform 200ms var(--ease),
+      visibility 150ms;
+  }
+  .action:hover [role='tooltip'],
+  .action:has(:focus-visible) [role='tooltip'] {
+    transform: none;
+    opacity: 1;
+    visibility: visible;
+  }
   .profile {
+    border-radius: inherit;
     background: linear-gradient(100deg, var(--tint), transparent);
     padding: 15px 19px;
   }
@@ -344,6 +479,7 @@
     border-radius: 14px;
   }
   .options button {
+    border-radius: 11px;
     flex: 1;
     height: 32px;
     font-size: 12px;

@@ -48,8 +48,16 @@ export function trackActivity(win: Window, hint: (idle: boolean) => void) {
   win.addEventListener('blur', focusChanged, { signal });
   doc.addEventListener('visibilitychange', focusChanged, { signal });
   focusChanged();
-  return () => {
+  function release() {
+    if (idle || doc.hidden) return;
+    win.clearTimeout(timer);
+    timer = undefined;
+    idle = true;
+    hint(true);
+  }
+  const dispose = () => {
     win.clearTimeout(timer);
     events.abort();
   };
+  return Object.assign(dispose, { release });
 }

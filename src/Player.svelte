@@ -1,5 +1,8 @@
 <script lang="ts">
+  import { scrollList } from './scroll';
+  import { pace } from './playback-motion';
   import { tick } from 'svelte';
+  import { prefersReducedMotion } from 'svelte/motion';
   import {
     Play,
     Pause,
@@ -10,14 +13,12 @@
     Shuffle,
     Heart,
     ListMusic,
-    MicVocal,
     ChevronUp,
     ChevronDown,
     LoaderCircle,
     Maximize2,
     X,
     Check,
-    LockKeyhole,
     AudioLines,
   } from '@lucide/svelte';
   import { artistName, prefs, t } from './i18n.svelte';
@@ -38,14 +39,14 @@
     activeLine,
   } from './models';
   import { api } from './bridge';
-  import { reveal, still } from './motion';
+  import { panelZoom, reveal, still } from './motion';
   import Cover from './Cover.svelte';
   import Volume from './Volume.svelte';
   import Tracks from './Tracks.svelte';
   let {
     player: p,
     track,
-    queue,
+    trackIndex,
     more,
     membership,
     selectQuality,
@@ -53,12 +54,13 @@
     favorite,
     mini,
     restore,
-    drawer = $bindable(),
+    expanded = $bindable(),
+    queueOpen = $bindable(),
     quality = $bindable(),
   }: {
     player: Playback;
     track?: Track;
-    queue: Track[];
+    trackIndex: ReadonlyMap<number, Track>;
     more: More;
     membership: Membership;
     selectQuality: (q: Quality) => void;
@@ -66,7 +68,8 @@
     favorite: (track: Track) => void;
     mini: boolean;
     restore: () => void;
-    drawer: 'lyrics' | 'queue' | null;
+    expanded: boolean;
+    queueOpen: boolean;
     quality: boolean;
   } = $props();
   let playable = $derived(canTransport(p, track));
@@ -78,14 +81,16 @@
   let providerIndex = $state(-1);
   let hidden = $state(document.hidden);
   let currentId = $derived(track?.id);
+  const trackMotion = $derived(
+    currentId != null && !hidden && prefs.motion !== 'off' && !prefersReducedMotion.current,
+  );
   let remoteMid = $derived(track?.mid);
   let buffering = $derived(p.buffering);
   let timed = $derived(lines.every((row) => row.time !== null));
-  let line = $derived(
-    timed ? activeLine(lines as { time: number; text: string }[], played) : providerIndex,
-  );
+  let line = $derived(timed ? activeLine(lines as { time: number; text: string }[], played) : providerIndex);
   let lyricsView = $state<HTMLDivElement>();
   let queueView = $state<Tracks>();
+  let queueIds = $derived(p.queue);
   let previousVolume = $state<number | null>(null);
   const modes: Mode[] = ['list', 'one', 'shuffle'];
   const levels: Quality[] = ['standard', 'hq', 'sq'];
@@ -108,28 +113,22 @@
       mid = remoteMid;
     lines = [];
     providerIndex = -1;
-    if (!id || drawer !== 'lyrics' || mini || (mid && hidden)) return;
+    if (!id || !expanded || mini || (mid && hidden)) return;
     let cancelled = false,
       timer: number | undefined;
     function accept(rows: QQText['lines']) {
       if (!cancelled) lines = hasText(rows) ? rows : [];
     }
-    async function read(cursorOnly = false, attempts = 0) {
+    async function read(attempts = 0) {
       if (cancelled || !mid) return;
-      const next = await api.qqLyrics(mid, cursorOnly).catch(() => null);
+      const next = await api.qqLyrics(mid).catch(() => null);
       if (cancelled) return;
       if (!next?.count) {
-        if (attempts < 10) timer = window.setTimeout(() => void read(false, attempts + 1), 500);
+        if (attempts < 10) timer = window.setTimeout(() => void read(attempts + 1), 500);
         return;
       }
-      if (cursorOnly && next.count !== lines.length) {
-        void read();
-        return;
-      }
-      if (!cursorOnly) accept(next.lines);
+      accept(next.lines);
       providerIndex = next.active;
-      if (lines.length && lines.some((x) => x.time === null))
-        timer = window.setTimeout(() => void read(true), 390);
     }
     if (mid) {
       if (!buffering) void read();
@@ -143,9 +142,45 @@
       window.clearTimeout(timer);
     };
   });
+  // Only untimed lyrics require a provider cursor. Pause the timer with the
+  // song and request one fresh cursor when the user seeks while paused.
+  const playing = $derived(p.playing);
+  const progressRunning = $derived(
+    trackMotion && playable && playing && !buffering && draft === null && length > 0 && played < length,
+  );
+  const pausedPosition = $derived(playing ? null : p.position);
+  $effect(() => {
+    const mid = remoteMid,
+      count = lines.length;
+    if (!mid || !count || timed || hidden || mini || !expanded) return;
+    const advance = pausedPosition === null;
+    let cancelled = false,
+      timer: number | undefined;
+    async function cursor(id: string) {
+      const next = await api.qqLyrics(id, true).catch(() => null);
+      if (cancelled || !next?.count) return;
+      if (next.count !== count) {
+        const fresh = await api.qqLyrics(id).catch(() => null);
+        if (cancelled || !fresh) return;
+        lines = hasText(fresh.lines) ? fresh.lines : [];
+        providerIndex = fresh.active;
+        return;
+      }
+      providerIndex = next.active;
+      if (advance) timer = window.setTimeout(() => void cursor(id), 390);
+    }
+    timer = window.setTimeout(() => void cursor(mid), advance ? 390 : 90);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  });
   let fill: HTMLElement, head: HTMLElement;
   let animations: Animation[] = [];
+  let stopRail: (() => void) | undefined;
   function stopProgress() {
+    stopRail?.();
+    stopRail = undefined;
     for (const animation of animations) animation.cancel();
     animations = [];
   }
@@ -156,7 +191,7 @@
   $effect(() => {
     const pos = Math.max(0, Math.min(length, played));
     const id = currentId;
-    const running = p.playing && !p.buffering && !hidden && draft === null && length > 0 && !still();
+    const running = progressRunning;
     const now = performance.now();
     if (
       running &&
@@ -168,7 +203,7 @@
       return;
     stopProgress();
     if (!fill || !head) return;
-    // Keep the rail's layout stable while the compositor moves the playhead.
+    // Keep the rail's layout stable while the playhead moves.
     // The thumb translates separately so its size stays constant near zero.
     const ratio = pos / (length || 1);
     const bar = `scaleX(${ratio})`;
@@ -189,10 +224,23 @@
       fill.animate([{ transform: bar }, { transform: 'scaleX(1)' }], timing),
       head.animate([{ transform: thumb }, { transform: 'translateX(0%)' }], timing),
     ];
+    stopRail = pace(...animations);
   });
   $effect(() => stopProgress);
+  function shimmer(node: HTMLElement) {
+    if (!progressRunning) return;
+    const light = node.animate([{ transform: 'translateX(-100%)' }, { transform: 'translateX(100%)' }], {
+      duration: prefs.motion === 'calm' ? 2600 : 1400,
+      iterations: Infinity,
+    });
+    const stop = pace(light);
+    return () => {
+      stop();
+      light.cancel();
+    };
+  }
   $effect(() => {
-    if (!playable && drawer === 'lyrics') drawer = null;
+    if (!playable && expanded) expanded = false;
     if (!track?.mid) quality = false;
   });
   $effect(() => {
@@ -210,13 +258,57 @@
   });
   $effect(() => {
     const view = queueView,
-      id = p.queue[p.index];
-    if (view && drawer === 'queue') void tick().then(() => view.show(id));
+      id = currentId;
+    if (view && queueOpen && id !== undefined) {
+      void tick().then(() => {
+        if (queueOpen && view === queueView && id === currentId) view.show(id);
+      });
+    }
   });
   function open(which: 'queue' | 'lyrics') {
-    if (which === 'lyrics' && !playable) return;
     quality = false;
-    drawer = drawer === which ? null : which;
+    if (which === 'queue') queueOpen = !queueOpen;
+    else if (playable) {
+      queueOpen = false;
+      expanded = !expanded;
+    }
+  }
+  // The player lives for the session. Keep time here, not in persistent
+  // settings, so unmounting the detail view does not rewind the record.
+  // Each keyed cover owns its own cursor. Cleanup of the outgoing element
+  // must never write its angle into a different song's animation.
+  let record = $derived({ id: currentId, elapsed: 0 });
+  function breathe(node: HTMLElement) {
+    const glow = node.animate(
+      [
+        { opacity: 0.25, transform: 'scale(.86)' },
+        { opacity: 0.74, transform: 'scale(1.14)' },
+      ],
+      { duration: 3550, iterations: Infinity, direction: 'alternate', easing: 'ease-in-out' },
+    );
+    glow.pause();
+    $effect(() => {
+      if (trackMotion && playing && expanded && !mini) return pace(glow);
+    });
+    return () => glow.cancel();
+  }
+  function rememberAngle(node: HTMLElement) {
+    const cover = node.querySelector<HTMLElement>('.cover');
+    if (!cover || prefs.artwork !== 'disc') return;
+    const cursor = record;
+    const spin = cover.animate([{ rotate: '0deg' }, { rotate: '360deg' }], {
+      duration: 25000,
+      iterations: Infinity,
+    });
+    spin.pause();
+    spin.currentTime = cursor.elapsed;
+    $effect(() => {
+      if (trackMotion && playing && expanded && !mini) return pace(spin);
+    });
+    return () => {
+      cursor.elapsed = Number(spin.currentTime ?? cursor.elapsed) % 25000;
+      spin.cancel();
+    };
   }
   function seek(seconds: number) {
     stopProgress();
@@ -227,6 +319,48 @@
     const index = p.queue.indexOf(item.id);
     if (index >= 0) send(index === p.index ? { type: 'toggle' } : { type: 'jump', index });
   }
+  function panLabel(text: HTMLElement) {
+    const clip = text.parentElement;
+    if (!clip || !trackMotion) return;
+    const speed = prefs.motion === 'calm' ? 24 : 34;
+    let animation: Animation | undefined;
+    let stop: (() => void) | undefined;
+    let distance = 0;
+    // Observe the intrinsic text width too, so late fonts and artist updates
+    // are handled even when the dock's available width stays the same.
+    const observer = new ResizeObserver(() => {
+      const width = clip.clientWidth;
+      const overflow = width > 0 ? Math.max(0, text.offsetWidth - width) : 0;
+      if (overflow === distance) return;
+      distance = overflow;
+      stop?.();
+      stop = undefined;
+      animation?.cancel();
+      if (!distance) return;
+      const hold = 750;
+      const duration = Math.max(500, (distance / speed) * 1000) + hold * 2;
+      const start = 'translateX(0)';
+      const end = `translateX(-${distance}px)`;
+      // Adjacent half-pauses meet at each turnaround, regardless of length.
+      animation = text.animate(
+        [
+          { transform: start },
+          { transform: start, offset: hold / duration },
+          { transform: end, offset: 1 - hold / duration },
+          { transform: end },
+        ],
+        { duration, delay: hold, direction: 'alternate', iterations: Infinity },
+      );
+      stop = pace(animation);
+    });
+    observer.observe(clip);
+    observer.observe(text);
+    return () => {
+      observer.disconnect();
+      stop?.();
+      animation?.cancel();
+    };
+  }
 </script>
 
 <svelte:document onvisibilitychange={() => (hidden = document.hidden)} />
@@ -234,14 +368,14 @@
   <div class="transport">
     {#if !mini}
       <button
-        class="icon mode"
-        title={t(p.mode)}
-        aria-label={t('mode') + ' · ' + t(p.mode)}
-        onclick={cycle}
+        class={['icon', 'like', { liked: track?.liked }]}
+        disabled={!track}
+        title={t(track?.liked ? 'removeFavorite' : 'addFavorite')}
+        aria-label={t(track?.liked ? 'removeFavorite' : 'addFavorite')}
+        aria-pressed={!!track?.liked}
+        onclick={() => track && favorite(track)}
       >
-        {#if p.mode === 'shuffle'}<Shuffle size={18} />{:else if p.mode === 'one'}<Repeat1
-            size={19}
-          />{:else}<Repeat size={19} />{/if}
+        <Heart size={18} fill={track?.liked ? 'currentColor' : 'none'} />
       </button>
     {/if}
     <button
@@ -261,10 +395,11 @@
       aria-label={t(active ? 'pause' : 'play')}
       onclick={() => send({ type: 'toggle' })}
     >
-      {#if p.buffering}<LoaderCircle size={21} class="loader" />{:else if p.playing}<Pause
-          size={20}
-          fill="currentColor"
-        />{:else}<Play size={20} fill="currentColor" />{/if}
+      <span class={['glyph', { running: p.playing, busy: p.buffering }]} aria-hidden="true">
+        <span class="start"><Play size={20} fill="currentColor" /></span>
+        <span class="pause"><Pause size={20} fill="currentColor" /></span>
+        {#if p.buffering}<LoaderCircle size={21} class="loader" />{/if}
+      </span>
     </button>
     <button
       class="icon skip"
@@ -276,21 +411,16 @@
       <SkipForward size={19} fill="currentColor" />
     </button>
     {#if !mini}
-      <button
-        class={['icon', 'mode', { active: drawer === 'lyrics' }]}
-        title={t('lyrics')}
-        aria-label={t('lyrics')}
-        aria-pressed={drawer === 'lyrics'}
-        disabled={!playable}
-        onclick={() => open('lyrics')}
-      >
-        <MicVocal size={18} />
+      <button class="icon mode" title={t(p.mode)} aria-label={t('mode') + ' · ' + t(p.mode)} onclick={cycle}>
+        {#if p.mode === 'shuffle'}<Shuffle size={18} />{:else if p.mode === 'one'}<Repeat1
+            size={19}
+          />{:else}<Repeat size={19} />{/if}
       </button>
     {/if}
   </div>
 {/snippet}
 
-{#if !mini && drawer === 'lyrics' && track}
+{#if !mini && expanded && track}
   <section
     class="expanded"
     data-tauri-drag-region
@@ -303,13 +433,14 @@
       class="icon down"
       aria-label={t('collapse')}
       title={t('collapse')}
-      onclick={() => (drawer = null)}
+      onclick={() => (expanded = false)}
     >
       <ChevronDown />
     </button>
     {#key track.id}
       <div class="album" in:reveal={{ dy: 10, scale: 0.94 }}>
-        <div class={['print', { disc: prefs.artwork === 'disc', spinning: p.playing && !hidden }]}>
+        <div aria-hidden="true" class="aura" {@attach breathe}></div>
+        <div class={['print', { disc: prefs.artwork === 'disc' }]} {@attach rememberAngle}>
           <Cover {track} size={320} />
         </div>
         <h2 title={track.title}>{track.title}</h2>
@@ -317,7 +448,7 @@
       </div>
     {/key}
     {#if lines.length}
-      <div class="lyrics" bind:this={lyricsView}>
+      <div class="lyrics" {@attach scrollList} bind:this={lyricsView}>
         {#each lines as item, i}
           {#if item.time !== null}
             <button
@@ -336,20 +467,17 @@
       </div>
     {/if}
   </section>
-{:else if !mini && drawer === 'queue'}
-  <button class="shield" aria-label={t('collapse')} onclick={() => (drawer = null)}></button>
-  <section
-    class="panel queue"
-    aria-label={t('queue')}
-    in:reveal={{ dy: 27, scale: 0.955, duration: 430 }}
-    out:reveal={{ dy: 13 }}
-  >
+{/if}
+{#if !mini && queueOpen}
+  {const queue = $derived(queueIds.map((id) => trackIndex.get(id)).filter((item): item is Track => !!item))}
+  <button class="shield" aria-label={t('collapse')} onclick={() => (queueOpen = false)}></button>
+  <section class="panel queue" aria-label={t('queue')} transition:panelZoom>
     <div class="flex heading">
       <h2 class="grow">{t('queueCount', { count: p.queue.length })}</h2>
       {#if queue.length}<button class="subtle" onclick={() => send({ type: 'clear' })}>
           {t('clearQueue')}
         </button>{/if}
-      <button class="icon" title={t('dismiss')} aria-label={t('dismiss')} onclick={() => (drawer = null)}>
+      <button class="icon" title={t('dismiss')} aria-label={t('dismiss')} onclick={() => (queueOpen = false)}>
         <X size={18} />
       </button>
     </div>
@@ -374,14 +502,8 @@
 {/if}
 
 {#if !mini && quality}
-  <button class="shield quality-shield" aria-label={t('collapse')} onclick={() => (quality = false)}
-  ></button>
-  <section
-    class="panel quality"
-    aria-label={t('qualityTitle')}
-    in:reveal={{ dy: 14, scale: 0.93 }}
-    out:reveal={{ dy: 5 }}
-  >
+  <button class="shield quality-shield" aria-label={t('collapse')} onclick={() => (quality = false)}></button>
+  <section class="panel quality" aria-label={t('qualityTitle')} transition:panelZoom>
     <h3>{t('quality')}</h3>
     {#each levels as value}
       {const enabled = $derived(qualityEnabled(p, !!track?.mid, value))}
@@ -395,20 +517,21 @@
         }}
       >
         <AudioLines size={16} /><span class="grow">{t(value)}</span>
-        {#if p.actualQuality === value}<Check size={16} />{:else if !enabled}<LockKeyhole size={14} />{/if}
+        {#if p.actualQuality === value}<Check size={16} />{/if}
       </button>
     {/each}
   </section>
 {/if}
 
-<footer class={['dock', { mini }]} data-tauri-drag-region>
+<footer class={['dock', { mini, full: expanded && !!track && !mini }]} data-tauri-drag-region>
   <div class="now" data-tauri-drag-region>
     {#key track?.id}
       <button
         class="now-button"
         disabled={!playable || mini}
         onclick={() => open('lyrics')}
-        title={t('showPlayer')}
+        title={t(expanded ? 'collapse' : 'showPlayer')}
+        aria-expanded={expanded}
         in:reveal={{ dx: -8, dy: 0, scale: 1, duration: 300 }}
       >
         <div class="art">
@@ -416,32 +539,27 @@
               <ChevronUp size={19} />
             </span>{/if}
         </div>
-        <div class="stack" data-tauri-drag-region={mini ? true : undefined}>
-          <strong class="ellipsis" title={track?.title}>{track?.title || t('ready')}</strong>
-          <small class="ellipsis">
-            {p.buffering ? t('connecting') : track ? artistName(track.artist) : t('startHint')}
+        <div class={['stack', { scrolling: trackMotion }]} data-tauri-drag-region={mini ? true : undefined}>
+          <strong class="ellipsis" title={track?.title}>
+            <span {@attach panLabel}>{track?.title || t('ready')}</span>
+          </strong>
+          <small class="ellipsis" title={track ? artistName(track.artist) : undefined}>
+            <span {@attach panLabel}>
+              {p.buffering ? t('connecting') : track ? artistName(track.artist) : t('startHint')}
+            </span>
           </small>
         </div>
       </button>
     {/key}
-    {#if track && !mini}
-      <button
-        class={['icon', 'like', { liked: track.liked }]}
-        aria-label={t(track.liked ? 'removeFavorite' : 'addFavorite')}
-        aria-pressed={track.liked}
-        onclick={() => track && favorite(track)}
-      >
-        <Heart size={18} fill={track.liked ? 'currentColor' : 'none'} />
-      </button>
-    {/if}
   </div>
   <div class="middle">
     {@render transport()}
     <div class="seek numbers">
       <span>{clock(played)}</span>
-      <div class="line-track">
+      <div class={['line-track', { charging: progressRunning }]}>
         <i aria-hidden="true">
-          <b bind:this={fill}><em></em></b><span class="thumb" bind:this={head}></span>
+          <b bind:this={fill}><em><span {@attach shimmer}></span></em></b>
+          <span class="thumb" bind:this={head}></span>
         </i>
         <input
           aria-label={t('progress')}
@@ -477,20 +595,20 @@
               : t('quality')}
           aria-expanded={quality}
           onclick={() => {
-            if (drawer === 'queue') drawer = null;
+            if (queueOpen) queueOpen = false;
             quality = !quality;
             if (quality) send({ type: 'inspectQuality' });
           }}
         >
-          {p.actualQuality ? t(p.actualQuality) : t('quality')}
+          {track.mid && p.actualQuality ? t(p.actualQuality) : t('quality')}
         </button>
       {/if}
       <Volume value={previousVolume ?? p.volume} {change} />
       <button
-        class={['icon', { active: drawer === 'queue' }]}
+        class={['icon', { active: queueOpen }]}
         title={t('queueCount', { count: p.queue.length })}
         aria-label={t('queue')}
-        aria-expanded={drawer === 'queue'}
+        aria-expanded={queueOpen}
         onclick={() => open('queue')}
       >
         <ListMusic size={21} />
@@ -505,7 +623,7 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(278px, 1.34fr) minmax(0, 1fr);
     align-items: center;
-    padding: 0 20px;
+    padding: 0 calc(var(--pad) - 1px);
     gap: 17px;
     position: relative;
     z-index: 9;
@@ -513,7 +631,29 @@
     background: var(--bar);
     box-shadow: var(--raised);
     border: 1px solid var(--edge);
-    backdrop-filter: blur(32px) saturate(145%);
+  }
+  .dock:not(.mini) {
+    position: absolute;
+    bottom: 12px;
+    left: var(--side);
+    right: 12px;
+    transition:
+      left 320ms var(--ease),
+      right 320ms var(--ease),
+      bottom 320ms var(--ease),
+      border-radius var(--follow),
+      box-shadow var(--follow);
+  }
+  .dock.full:not(.mini) {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding-inline: clamp(22px, 4vw, 72px);
+    border-radius: 0;
+    box-shadow: none;
+    border: none;
+    background: transparent;
+    backdrop-filter: none;
   }
   .now,
   .actions,
@@ -551,14 +691,27 @@
   .now-button:hover .art span {
     opacity: 1;
   }
-  .now-button:hover .art :global(svg) {
-    transform: translateY(-2px);
+  .art span :global(svg) {
+    transition: transform 320ms var(--spring);
+  }
+  .now-button[aria-expanded='true'] .art span :global(svg) {
+    transform: rotate(180deg);
+  }
+  .now-button:focus-visible .art span {
+    opacity: 1;
   }
   .now-button strong {
     font-size: 14px;
   }
+  .now-button .scrolling .ellipsis {
+    text-overflow: clip;
+  }
+  .now-button .scrolling .ellipsis > span {
+    display: block;
+    width: max-content;
+    pointer-events: none;
+  }
   .like {
-    margin-left: 7px;
     color: var(--muted);
   }
   .like.liked {
@@ -595,8 +748,37 @@
   .play:enabled:active {
     transform: scale(0.93);
   }
-  .play :global(.lucide-play) {
-    margin-left: 3px;
+  .glyph {
+    position: relative;
+    width: 22px;
+    height: 22px;
+    display: grid;
+    place-items: center;
+  }
+  .glyph > span {
+    position: absolute;
+    display: grid;
+    place-items: center;
+    inset: 0;
+    transition:
+      opacity 140ms ease,
+      transform 240ms var(--spring);
+  }
+  .glyph .start {
+    transform: translateX(1px);
+  }
+  .glyph.running .start,
+  .glyph.busy .start {
+    opacity: 0;
+    transform: rotate(34deg) scale(0.45);
+  }
+  .glyph:not(.running) .pause,
+  .glyph.busy .pause {
+    opacity: 0;
+    transform: rotate(-34deg) scale(0.45);
+  }
+  .play:has(.running) {
+    box-shadow: 0 3px 16px color-mix(in srgb, var(--accent) 22%, transparent);
   }
   .mode {
     color: var(--muted);
@@ -606,17 +788,25 @@
     stroke-width: 1.3;
   }
   .actions {
+    --volume-width: clamp(70px, calc(25vw - 178px), 118px);
     justify-content: flex-end;
     gap: clamp(6px, 1.2vw, 18px);
   }
+  .actions:has(:global(.volume:hover), :global(.volume :focus-visible), :global(.volume input:active))
+    .bitrate {
+    translate: calc(0px - var(--volume-width));
+  }
   .bitrate {
+    transition:
+      translate 240ms var(--ease),
+      background var(--tap);
     padding: 4px 9px;
     border-radius: 9px;
     font-size: 12px;
     border: 1px solid var(--rail);
     color: var(--muted);
   }
-  .bitrate:hover,
+  .bitrate:hover:enabled,
   .bitrate[aria-expanded='true'] {
     color: var(--accent);
     background: var(--tint);
@@ -687,20 +877,16 @@
   :global(:root:not([data-pointer])) .line-track:has(input:enabled):focus-within .thumb:after {
     transform: translate(50%, -50%) scale(1);
   }
-  .line-track:has(input:enabled):hover em:after {
-    content: '';
+  .line-track.charging em span {
     position: absolute;
     inset: 0;
     background: linear-gradient(90deg, transparent 12%, #fff9 76%, transparent);
-    animation: charge 1.4s linear infinite;
+    opacity: 0.65;
+    transition: opacity var(--tap);
   }
-  @keyframes charge {
-    from {
-      transform: translateX(-100%);
-    }
-    to {
-      transform: translateX(100%);
-    }
+  .line-track.charging:hover em span,
+  .line-track.charging:has(input:focus-visible) em span {
+    opacity: 1;
   }
   .line-track input {
     width: 100%;
@@ -719,8 +905,7 @@
     cursor: default;
     width: 100%;
     height: 100%;
-    background: rgb(20 13 2/0.045);
-    animation: appear 0.2s;
+    background: transparent;
   }
   .shield:enabled:active {
     transform: none;
@@ -731,9 +916,9 @@
     z-index: 8;
     right: 16px;
     bottom: calc(var(--player) + 23px);
+    transform-origin: right bottom;
     display: flex;
     flex-direction: column;
-    transform-origin: bottom right;
   }
   .queue {
     width: 398px;
@@ -752,7 +937,7 @@
   .quality {
     width: 206px;
     padding: 17px;
-    right: clamp(145px, 16vw, 250px);
+    right: clamp(46px, 7vw, 96px);
     gap: 4px;
     border-radius: 22px;
   }
@@ -770,7 +955,7 @@
   .quality button:hover:enabled {
     background: var(--hover);
   }
-  .quality button[aria-pressed='true'] {
+  .quality button:enabled[aria-pressed='true'] {
     background: var(--tint);
     color: var(--accent-ink);
     font-weight: 600;
@@ -778,24 +963,53 @@
 
   .expanded {
     position: absolute;
-    inset: 0 0 calc(var(--player) + 19px);
+    inset: 0;
     z-index: 6;
     display: grid;
     grid-template-columns: 1fr 1fr;
     align-items: center;
-    backdrop-filter: blur(34px) saturate(118%);
     background:
       radial-gradient(
-        ellipse at 25% 42%,
-        color-mix(in srgb, var(--art-color) 26%, transparent),
-        transparent 57%
+        ellipse at 27% 43%,
+        color-mix(in srgb, var(--art-color) 15%, transparent),
+        transparent 64%
       ),
       radial-gradient(ellipse at 90% 10%, color-mix(in srgb, var(--p1) 14%, transparent), transparent 50%),
-      color-mix(in srgb, var(--tint-base) 97%, transparent);
-    padding: clamp(32px, 5vh, 70px) 6vw 16px;
+      var(--sheet);
+    padding: clamp(32px, 5vh, 70px) 6vw calc(var(--player) + 12px);
     transform-origin: left bottom;
-    border-radius: 0 0 25px 25px;
+
     isolation: isolate;
+  }
+  .expanded::before {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    pointer-events: none;
+    background: url('./assets/dither.png') repeat;
+    opacity: 0.036;
+  }
+  .album {
+    position: relative;
+    isolation: isolate;
+  }
+  .aura {
+    position: absolute;
+    z-index: -1;
+    pointer-events: none;
+    width: min(59vw, 77vh, 700px);
+    aspect-ratio: 1;
+    left: 50%;
+    top: calc(50% - 44px);
+    translate: -50% -50%;
+    background: radial-gradient(
+      closest-side,
+      var(--art-color),
+      color-mix(in srgb, var(--art-color) 52%, transparent) 60%,
+      transparent
+    );
+    opacity: 0.28;
   }
   .down {
     position: absolute;
@@ -832,25 +1046,6 @@
       0 0 0 9px color-mix(in srgb, var(--base) 45%, transparent),
       0 0 0 10px var(--line),
       0 25px 56px -18px color-mix(in srgb, var(--art-color) 59%, #0003);
-  }
-  .print.disc :global(.cover) {
-    animation: record-turn 25s linear infinite paused;
-  }
-  .print.disc.spinning :global(.cover) {
-    animation-play-state: running;
-  }
-  :global([data-motion='off']) .print.disc :global(.cover) {
-    animation: none;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .print.disc :global(.cover) {
-      animation: none;
-    }
-  }
-  @keyframes record-turn {
-    to {
-      transform: rotate(360deg);
-    }
   }
   .print :global(.cover) {
     width: min(34vw, 41vh, 370px);
@@ -922,7 +1117,7 @@
     border: none;
     overflow: hidden;
     grid-template-columns: minmax(0, 1fr) auto auto;
-    padding: 0 13px;
+    padding: 0 13px 7px;
     gap: 12px;
   }
   .mini .transport {
@@ -937,22 +1132,32 @@
   }
   .mini .seek {
     position: absolute;
-    bottom: 0;
-    left: 12px;
-    right: 12px;
+    bottom: 3px;
+    left: 6%;
+    right: 6%;
   }
   .mini .seek > span {
     display: none;
   }
   .mini .line-track {
-    height: 11px;
+    height: 16px;
+  }
+  .mini .thumb:after {
+    width: 9px;
+    height: 9px;
+    box-shadow:
+      0 0 0 2px var(--menu),
+      0 0 0 4px var(--ring);
+  }
+  .mini .line-track:has(input:enabled):hover i {
+    height: 5px;
   }
   .mini .line-track i {
     height: 3px;
   }
-  @media (max-width: 920px) {
+  @media (max-width: 980px) {
     .dock:not(.mini) {
-      padding: 0 12px;
+      padding: 0 10px 0 calc(var(--pad) - 1px);
       gap: 9px;
       grid-template-columns: minmax(0, 1fr) minmax(230px, 1.27fr) minmax(0, 1fr);
     }
@@ -962,14 +1167,62 @@
     .now-button {
       gap: 9px;
     }
-    .like {
-      margin-left: 2px;
-    }
+
     .actions {
       gap: 5px;
     }
     .bitrate {
       padding-inline: 6px;
+    }
+  }
+  @media (max-width: 1080px) {
+    .actions {
+      gap: 6px;
+    }
+    .bitrate {
+      padding-inline: 5px;
+    }
+  }
+  @media (max-width: 935px) {
+    .actions {
+      --volume-width: clamp(54px, calc(19vw - 97px), 78px);
+    }
+    .actions :global(.icon) {
+      width: 30px;
+    }
+    .dock:not(.full, .mini):has(
+        :global(.volume:hover),
+        :global(.volume :focus-visible),
+        :global(.volume input:active)
+      )
+      .middle {
+      translate: -10px;
+    }
+    .middle {
+      transition: translate 240ms var(--ease);
+    }
+  }
+  @media (max-width: 865px) {
+    .now .art {
+      width: 39px;
+      height: 39px;
+      display: grid;
+      place-content: center;
+    }
+    .actions {
+      gap: 2px;
+    }
+    .now-button {
+      gap: 6px;
+    }
+    .bitrate {
+      padding-inline: 4px;
+    }
+    .transport {
+      gap: 2px;
+    }
+    .seek {
+      gap: 5px;
     }
   }
   @media (max-height: 645px) {
