@@ -2,7 +2,7 @@
   "name": "windnote",
   "private": true,
   "license": "MIT",
-  "version": "0.3.0",
+  "version": "0.4.4",
   "type": "module",
   "scripts": {
     "dev": "vite",

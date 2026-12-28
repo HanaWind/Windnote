@@ -16,8 +16,19 @@
     const packet = previous.packet;
     if (!packet) return waiting;
     previous.packet = null;
-    if (!packet.more) delete window[slot];
+    if (!packet.more && !previous.details && !previous.saved && !previous.created) delete window[slot];
     return packet;
+  }
+  if (request.op === 'details') {
+    if (!previous?.details || previous.running) return { phase: 'unavailable' };
+    previous.details.then((result) => (previous.packet = result));
+    previous.details = null;
+    return waiting;
+  }
+  if (request.op === 'saved' || request.op === 'created') {
+    if (!previous?.[request.op] || previous.running) return { phase: 'unavailable' };
+    previous[request.op]();
+    return waiting;
   }
   if (request.op === 'next') {
     if (!previous?.next || previous.running) return { phase: 'unavailable' };
@@ -75,30 +86,143 @@
     return 'unknown';
   };
   const productInfo = request.profile ? product().catch(() => 'unknown') : null;
-  // Enrich the public list rows in one request. The owner id stays in this view.
-  const lists = async (data) => {
-    const owner = data.login_uin || (mine(data) && data.dirinfo?.host_uin);
-    if (!request.profile || !numeric(owner)) return [];
+  const listId = (item) =>
+    [item?.tid, item?.disstid, item?.dissid, item?.id].find((value) =>
+      typeof value === 'string' ? /^[1-9]\d{0,18}$/.test(value) : numeric(value),
+    );
+  const likesIds = new Set();
+  // Project only display metadata. A playlist id (tid) is not its owner's
+  // directory index (dirId). Directory 201 is already the Likes section.
+  const summaries = (items, saved, deleted) => {
+    const removed = new Set(Array.isArray(deleted) ? deleted.map(String) : []);
+    const output = [];
+    for (const p of items) {
+      if (!p || Number(p.invalid) === 1) continue;
+      const mid = String(listId(p) ?? '');
+      if (!mid || removed.has(mid)) continue;
+      const directory = Number(p.dirId ?? p.dirid ?? p.dir_id);
+      if (!saved && directory === 201) {
+        likesIds.add(mid);
+        continue;
+      }
+      const title =
+        text(p.dirName) ||
+        text(p.dirname) ||
+        text(p.title) ||
+        text(p.name) ||
+        text(p.dissname) ||
+        text(p.diss_name);
+      const cover =
+        text(p.picUrl) ||
+        text(p.picurl) ||
+        text(p.bigpicUrl) ||
+        text(p.logo) ||
+        text(p.cover) ||
+        text(p.cover_url) ||
+        text(p.diss_cover) ||
+        text(p.albumPicUrl);
+      const description = (text(p.desc) || text(p.description) || text(p.introduction)).replace(
+        /<br\s*\/?>/gi,
+        ' ',
+      );
+      if (title || cover || description)
+        output.push({
+          mid,
+          cover,
+          description,
+          ...(title ? { title } : {}),
+          ...(saved ? { saved } : {}),
+          ...(!saved && directory > 0 ? { directory: true } : {}),
+        });
+    }
+    return output;
+  };
+  // GetPlaylistByUin returns all created playlists without a range.
+  const lists = async (owner) => {
+    if (!owner) return null;
     const page = await read(
       'music.musicasset.PlaylistBaseRead',
       'GetPlaylistByUin',
       { uin: String(owner) },
       3000,
     );
-    if (!Array.isArray(page?.v_playlist)) return [];
-    return page.v_playlist
-      .filter((p) => numeric(p.tid))
-      .slice(0, 500)
-      .map((p) => ({
-        mid: String(p.tid),
-        cover: text(p.logo) || text(p.picurl) || text(p.cover) || text(p.cover_url),
-        description: (text(p.desc) || text(p.description) || text(p.introduction)).replace(
-          /<br\s*\/?>/gi,
-          ' ',
-        ),
-      }))
-      .filter((p) => p.cover || p.description);
+    if (!Array.isArray(page?.v_playlist)) return null;
+    return page;
   };
+  // Both profile sources are scoped to the same provider-owned page.
+  // The legacy directory also accepts the opaque public profile identifier,
+  // which can be the only identifier present when numeric lookup is unavailable.
+  const directoryPage = async (owner, offset, size) => {
+    const url =
+      'https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?format=json&hostuin=' +
+      encodeURIComponent(owner) +
+      '&sin=' +
+      offset +
+      '&size=' +
+      size;
+    const response = await fetch(url, {
+      credentials: 'include',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok || Number(response.headers.get('content-length')) > 4000000) throw Error();
+    const json = await response.json();
+    if (json?.code !== 0 || !json.data) throw Error();
+    return json.data;
+  };
+  function preparePages(kind, owner) {
+    if (!owner) return;
+    const saved = kind === 'saved';
+    let offset = 0;
+    const size = 100;
+    const seen = new Set();
+    async function loadPage() {
+      const reply = saved
+        ? await read(
+            'music.musicasset.PlaylistFavRead',
+            'CgiGetPlaylistFavInfo',
+            { uin: owner, offset, size },
+            4000,
+          )
+        : await directoryPage(owner, offset, size);
+      const rows = saved ? reply?.v_list : (reply?.disslist ?? reply?.list);
+      if (!Array.isArray(rows) || Number(reply.hide) === 1) throw Error();
+      const artwork = summaries(rows, saved, reply.v_delTids).filter((item) => {
+        if (seen.has(item.mid)) return false;
+        seen.add(item.mid);
+        return true;
+      });
+      offset += rows.length;
+      const total = reply.total ?? reply.totoal;
+      const wanted =
+        Number(reply.hasmore) === 1 ||
+        offset < Number(total) ||
+        (total == null && reply.hasmore == null && rows.length >= size);
+      const more =
+        wanted && !!rows.length && (!!artwork.length || offset === rows.length) && offset < 10000;
+      return {
+        phase: kind,
+        artwork,
+        likesIds: [...likesIds],
+        more,
+        limited: (wanted && !more) || !!reply.v_failTids?.length,
+      };
+    }
+    // Start the first page while favourites and the rendered lists are being
+    // read. Later pages are requested individually to limit WebView memory.
+    const fetchPage = () => loadPage().catch(() => ({ phase: 'unavailable' }));
+    let initial = fetchPage();
+    job[kind] = () => {
+      job.running = true;
+      (initial ?? fetchPage()).then((packet) => {
+        initial = null;
+        if (!packet.more) job[kind] = null;
+        job.packet = packet;
+        job.running = false;
+      });
+    };
+  }
   const playlist = (identity, offset, count = limit) =>
     read('music.srfDissInfo.DissInfo', 'CgiGetDiss', {
       disstid: 0,
@@ -109,7 +233,8 @@
       orderlist: true,
       tag: true,
     });
-  const liked = (data) => Number(data?.dirinfo?.dirid) === 201 && Array.isArray(data?.songlist);
+  const liked = (data) =>
+    Number(data?.dirinfo?.dirid ?? data?.dirinfo?.dirId) === 201 && Array.isArray(data?.songlist);
   const mine = (data) => {
     const info = data?.dirinfo;
     if (!info) return false;
@@ -152,7 +277,9 @@
     const lists = await read('music.musicasset.PlaylistBaseRead', 'GetPlaylistByUin', {
       uin: String(member),
     });
-    const own = lists?.v_playlist?.find((list) => Number(list.dirid) === 201 && numeric(list.tid));
+    const own = lists?.v_playlist?.find(
+      (list) => Number(list.dirId ?? list.dirid) === 201 && numeric(list.tid),
+    );
     if (own) {
       identity.disstid = Number(own.tid);
       first = await playlist(identity, 0);
@@ -180,10 +307,10 @@
   const page = async () => {
     if (offset === 0) await identify();
     const data = offset === 0 ? first : await playlist(identity, offset);
+    first = undefined;
     if (!liked(data)) return { phase: 'unavailable', name, avatar };
     const directory = data.dirinfo;
     const raw = data.songlist;
-    let artwork = [];
     if (offset === 0) {
       // Never substitute a different playlist for the current account's
       // favourites. Use the rendered preview for a cross-check when available.
@@ -207,9 +334,48 @@
         else if (svip != null && green != null && Number(svip) === 0 && Number(green) === 0)
           membership = 'regular';
       }
-      const [tier, enriched] = await Promise.all([productInfo, lists(data).catch(() => [])]);
-      if (tier && tier !== 'unknown') membership = tier;
-      artwork = enriched;
+      // The account badge and playlist artwork must not delay playable rows.
+      if (request.profile) {
+        const favoriteId = listId(directory);
+        if (favoriteId && String(favoriteId) !== '201') likesIds.add(String(favoriteId));
+        const own = mine(data);
+        const owner = [
+          data.login_uin,
+          data.login_user_info?.uin,
+          own && directory.host_uin,
+          own && directory.creator?.uin,
+          identity.host_uin,
+        ].find(numeric);
+        const publicId = [
+          data.encrypt_login,
+          data.login_user_info?.encrypt_uin,
+          own && directory.encrypt_uin,
+          own && directory.creator?.encrypt_uin,
+          identity.enc_host_uin,
+        ].find((s) => typeof s === 'string' && s.length > 0 && s.length <= 160 && s !== '0');
+        preparePages('saved', publicId);
+        const created = lists(owner)
+          .catch(() => null)
+          .then((page) => {
+            const artwork = page ? summaries(page.v_playlist, false, page.v_delTid) : [];
+            // Do not send offsets to GetPlaylistByUin. If the provider cannot
+            // confirm completion, supplement it with the paged profile directory.
+            if (
+              !page ||
+              !page.v_playlist.length ||
+              Number(page.bFinish) !== 1 ||
+              Number(page.total) > page.v_playlist.length
+            )
+              preparePages('created', publicId || owner);
+            return artwork;
+          });
+        job.details = Promise.all([productInfo, created]).then(([tier, artwork]) => ({
+          phase: 'details',
+          membership: tier,
+          likesIds: [...likesIds],
+          artwork,
+        }));
+      }
     }
     offset += raw.length;
     const total = Math.max(
@@ -225,7 +391,6 @@
     return {
       phase: 'ok',
       membership,
-      artwork,
       name,
       avatar,
       items,

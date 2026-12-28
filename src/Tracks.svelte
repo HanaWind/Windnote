@@ -1,6 +1,18 @@
 <script lang="ts">
-  import { Heart, Ellipsis, Play, Pause, X, Clock3, LoaderCircle } from '@lucide/svelte';
-  import { clock, visibleRange, type Track, type More, type Membership } from './models';
+  import { scrollList } from './scroll';
+  import { pace } from './playback-motion';
+  import { prefersReducedMotion } from 'svelte/motion';
+  import { Heart, Ellipsis, Play, Pause, X, Clock3, LoaderCircle, LocateFixed } from '@lucide/svelte';
+  import {
+    clock,
+    visibleRange,
+    outsideViewport,
+    nearEnd,
+    type Track,
+    type More,
+    type Membership,
+  } from './models';
+  import { still } from './motion';
   import { artistName, t } from './i18n.svelte';
   import Cover from './Cover.svelte';
   let {
@@ -17,6 +29,7 @@
     hasMore = false,
     loading = false,
     load,
+    autoLoad,
   }: {
     rows: Track[];
     current?: number;
@@ -31,15 +44,55 @@
     hasMore?: boolean;
     loading?: boolean;
     load?: () => void;
+    autoLoad?: () => void;
   } = $props();
+  let lastCount = 0;
+  let addedFrom = $state(Infinity);
+  $effect(() => {
+    const count = rows.length;
+    if (!compact && lastCount && count > lastCount && !still()) {
+      addedFrom = lastCount;
+      lastCount = count;
+      const timer = window.setTimeout(() => (addedFrom = Infinity), 390);
+      return () => {
+        clearTimeout(timer);
+        addedFrom = Infinity;
+      };
+    }
+    lastCount = count;
+  });
   let scroll = $state(0);
-  let height = $state(440);
+  let height = $state(0);
   let list: HTMLDivElement;
   let rowHeight = $derived(compact ? 57 : 60);
-  let range = $derived(visibleRange(rows.length, scroll, height, rowHeight));
-  export function show(id?: number) {
-    const i = rows.findIndex((item) => item.id === id);
-    list.scrollTop = i < 0 ? 0 : Math.max(0, i * rowHeight - height / 2 + rowHeight / 2);
+  const inset = 3;
+  let range = $derived(visibleRange(rows.length, scroll - inset, height, rowHeight));
+  let currentIndex = $derived(current === undefined ? -1 : rows.findIndex((item) => item.id === current));
+  let showLocator = $derived(outsideViewport(currentIndex, scroll - inset, height, rowHeight));
+  function equalizer(node: HTMLElement) {
+    if (!playing || showLocator || prefersReducedMotion.current || still()) return;
+    const bars = Array.from(node.children, (bar, i) =>
+      bar.animate([{ transform: 'scaleY(.32)' }, { transform: 'scaleY(1)' }], {
+        duration: 400,
+        iterations: Infinity,
+        easing: 'ease-in-out',
+        direction: 'alternate',
+        delay: [0, -300, -500][i],
+      }),
+    );
+    const stop = pace(...bars);
+    return () => {
+      stop();
+      for (const bar of bars) bar.cancel();
+    };
+  }
+  export function show(id?: number, animate = false) {
+    const i = id === current ? currentIndex : rows.findIndex((item) => item.id === id);
+    if (i < 0) return;
+    list.scrollTo({
+      top: Math.max(0, inset + (i + 0.5) * rowHeight - list.clientHeight / 2),
+      behavior: animate && !still() ? 'smooth' : 'instant',
+    });
     scroll = list.scrollTop;
   }
   function keyNav(e: KeyboardEvent) {
@@ -60,8 +113,8 @@
       ),
     );
     list.scrollTop = Math.min(
-      index * rowHeight,
-      Math.max(list.scrollTop, (index + 1) * rowHeight - height),
+      inset + index * rowHeight,
+      Math.max(list.scrollTop, inset + (index + 1) * rowHeight - height),
     );
     scroll = list.scrollTop;
     requestAnimationFrame(() =>
@@ -80,7 +133,17 @@
       <span></span><span class="duration" title={t('time')}><Clock3 size={15} /></span>
     </div>
   {/if}
-  <div class="rows" bind:this={list} bind:clientHeight={height} onscroll={() => (scroll = list.scrollTop)}>
+  <div
+    class="rows"
+    {@attach (el) =>
+      scrollList(el, () => {
+        if (!autoLoad && hasMore && !loading) load?.();
+      })}
+    style:padding-top={inset + 'px'}
+    bind:this={list}
+    bind:clientHeight={height}
+    onscroll={() => (scroll = list.scrollTop)}
+  >
     <div
       role="list"
       aria-label={compact ? t('queue') : t('songName')}
@@ -94,7 +157,7 @@
           t(active && (playing || buffering) ? 'pauseTrack' : 'playTrack', { name: item.title }),
         )}
         <div
-          class={['row', 'grid', { active }]}
+          class={['row', 'grid', { active, appended: index >= addedFrom }]}
           data-index={index}
           oncontextmenu={(e) => {
             e.preventDefault();
@@ -108,7 +171,7 @@
         >
           {#if !compact}<span class={['num', 'numbers', { top: index < 3 }]}>
               {#if active && buffering}<LoaderCircle class="loader" size={16} />
-              {:else if active}<span class={['bars', { playing }]}><i></i><i></i><i></i></span>
+              {:else if active}<span class="bars" {@attach equalizer}><i></i><i></i><i></i></span>
               {:else}{String(index + 1).padStart(2, '0')}{/if}
             </span>{/if}
           <button
@@ -119,7 +182,7 @@
             onkeydown={keyNav}
           >
             <div class="thumb">
-              <Cover track={item} size={compact ? 37 : 41} />
+              <Cover track={item} size={compact ? 37 : 41} immediate={compact} />
               <span class="overlay">
                 {#if active && (playing || buffering)}<Pause size={17} fill="currentColor" />{:else}<Play
                     size={17}
@@ -147,7 +210,9 @@
             </span>
           </button>
           {#if !compact}
-            <span title={artistName(item.artist)} class="artist ellipsis">{artistName(item.artist)}</span>
+            <span title={artistName(item.artist)} class="artist ellipsis">
+              {artistName(item.artist)}
+            </span>
             <span title={item.album} class="album ellipsis">{item.album || '—'}</span>
           {/if}
           <div class="buttons">
@@ -188,13 +253,25 @@
       {/each}
     </div>
     {#if hasMore}
-      <div class="bottom">
-        <button class="pill" disabled={loading} onclick={() => load?.()}>
-          {#if loading}<LoaderCircle class="loader" size={16} />{/if}{t('loadMore')}
-        </button>
-      </div>
+      {#key rows.length}
+        <div class="bottom" {@attach (el) => autoLoad && nearEnd(el, autoLoad)}>
+          <button class="pill" disabled={loading} onclick={() => load?.()}>
+            {#if loading}<LoaderCircle class="loader" size={16} />{/if}{t('loadMore')}
+          </button>
+        </div>
+      {/key}
     {/if}
   </div>
+  {#if showLocator}
+    <button
+      class="locate"
+      title={t('focusPlaying')}
+      aria-label={t('focusPlaying')}
+      onclick={() => show(current, true)}
+    >
+      <LocateFixed size={19} />
+    </button>
+  {/if}
 </div>
 
 <style>
@@ -227,6 +304,7 @@
   }
 
   .tracks {
+    position: relative;
     display: flex;
     flex-direction: column;
     flex: 1;
@@ -257,7 +335,25 @@
     min-height: 0;
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
-    padding-top: 3px;
+  }
+  .locate {
+    position: absolute;
+    bottom: 12px;
+    right: 14px;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    color: var(--accent-ink);
+    background: var(--menu);
+    border: 1px solid var(--ring);
+    box-shadow: var(--raised);
+    animation: appear 210ms var(--ease);
+    z-index: 2;
+  }
+  .locate:hover {
+    color: var(--on);
+    background: var(--accent);
+    transform: translateY(-2px);
   }
   .row {
     position: absolute;
@@ -266,6 +362,15 @@
     border-radius: 16px;
     transition: background-color var(--tap);
     contain: layout paint style;
+  }
+  .row.appended {
+    animation: append 260ms var(--ease);
+  }
+  @keyframes append {
+    from {
+      opacity: 0;
+      transform: translateY(9px);
+    }
   }
   .row:hover,
   .row:focus-within {
@@ -397,16 +502,6 @@
   }
   .bars i:nth-child(2) {
     height: 19px;
-    animation-delay: -0.3s;
-  }
-  .bars i:nth-child(3) {
-    animation-delay: -0.5s;
-  }
-  .bars.playing i {
-    animation-name: bars;
-    animation-duration: 0.8s;
-    animation-timing-function: ease-in-out;
-    animation-iteration-count: infinite;
   }
   .compact .grid {
     grid-template-columns: minmax(0, 1fr) 32px 32px;

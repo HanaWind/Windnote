@@ -536,6 +536,123 @@ pub fn cover(db: State<'_, Database>, id: i64) -> Result<String> {
     Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioInfo {
+    file_name: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration: f64,
+    bitrate: Option<u32>,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u8>,
+}
+
+// Read technical fields only on demand. Never send the local directory or
+// substitute the scanner's filename-based title for a missing metadata tag.
+fn inspect_audio(path: &Path) -> Result<AudioInfo> {
+    let file = lofty::probe::Probe::open(path)
+        .map_err(|_| "missingFile")?
+        .options(lofty::config::ParseOptions::new().read_cover_art(false))
+        .read()
+        .map_err(|_| "decode")?;
+    let tags = file.primary_tag().into_iter().chain(file.tags());
+    let prop = file.properties();
+    let value = |key: ItemKey| {
+        tags.clone()
+            .find_map(|tag| {
+                tag.get_string(&key)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            })
+            .map(str::to_owned)
+    };
+    Ok(AudioInfo {
+        file_name: path
+            .file_name()
+            .ok_or("missingFile")?
+            .to_string_lossy()
+            .into_owned(),
+        title: value(ItemKey::TrackTitle),
+        artist: value(ItemKey::TrackArtist),
+        album: value(ItemKey::AlbumTitle),
+        duration: prop.duration().as_secs_f64(),
+        bitrate: prop
+            .audio_bitrate()
+            .or_else(|| prop.overall_bitrate())
+            .filter(|v| *v > 0),
+        sample_rate: prop.sample_rate().filter(|v| *v > 0),
+        bit_depth: prop.bit_depth().filter(|v| *v > 0),
+    })
+}
+
+#[tauri::command]
+pub async fn reveal_file(db: State<'_, Database>, id: i64) -> Result<()> {
+    // Only an existing local library entry may be revealed. The WebView
+    // never supplies a path or receives the parent directory.
+    let (path, _) = db.file(id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if !path.is_absolute() || !path.is_file() {
+            return Err("missingFile".into());
+        }
+        #[cfg(windows)]
+        return with_shell_item(&path, |item| {
+            // SAFETY: the absolute item remains valid until the call returns.
+            // With zero child IDs Explorer selects the file in its parent.
+            unsafe {
+                windows_sys::Win32::UI::Shell::SHOpenFolderAndSelectItems(
+                    item,
+                    0,
+                    std::ptr::null(),
+                    0,
+                ) >= 0
+            }
+        });
+        #[cfg(not(windows))]
+        Err("desktopOnly".into())
+    })
+    .await
+    .map_err(|_| "failure".to_string())?
+}
+
+#[cfg(windows)]
+fn with_shell_item(
+    path: &Path,
+    select: impl FnOnce(*const windows_sys::Win32::UI::Shell::Common::ITEMIDLIST) -> bool,
+) -> Result<()> {
+    use std::{
+        os::windows::ffi::OsStrExt,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::{
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+        UI::Shell::SHParseDisplayName,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a blocking worker owns this COM apartment for the whole synchronous
+    // operation. Both S_OK and S_FALSE require balancing CoUninitialize.
+    unsafe {
+        if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return Err("failure".into());
+        }
+        let mut item = null_mut();
+        let parsed = SHParseDisplayName(wide.as_ptr(), null_mut(), &mut item, 0, null_mut());
+        let ok = parsed >= 0 && !item.is_null() && select(item);
+        CoTaskMemFree(item.cast());
+        CoUninitialize();
+        if ok { Ok(()) } else { Err("failure".into()) }
+    }
+}
+
+#[tauri::command]
+pub async fn audio_info(db: State<'_, Database>, id: i64) -> Result<AudioInfo> {
+    let (path, _) = db.file(id)?;
+    tauri::async_runtime::spawn_blocking(move || inspect_audio(&path))
+        .await
+        .map_err(|_| "decode".to_string())?
+}
+
 #[tauri::command]
 pub async fn lyrics(db: State<'_, Database>, id: i64) -> Result<String> {
     let path = db.file(id)?.0.with_extension("lrc");
@@ -713,6 +830,24 @@ mod tests {
                 .cancelled
         );
         assert_eq!(db.library().unwrap().tracks.len(), 2);
+        // Import the short track on a second scan. Metadata refreshes must
+        // retain the original insertion order, even for files scanned again.
+        let ids = || {
+            db.library()
+                .unwrap()
+                .tracks
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        let before = ids();
+        let second = db
+            .scan(vec![root.clone()], false, 0, &Scanner::default(), |_| {})
+            .unwrap();
+        assert_eq!((second.added, second.updated), (1, 2));
+        let after = ids();
+        assert!(after[0] > before[0]);
+        assert_eq!(after[1..], before);
         for (file, _) in files {
             std::fs::remove_file(file).unwrap()
         }
@@ -722,12 +857,52 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn local_file_is_a_single_shell_item_even_with_spaces_and_commas() {
+        let file = std::env::temp_dir().join(format!("Windnote 空白, {}.wav", fastrand::u64(..)));
+        std::fs::write(&file, silence(1)).unwrap();
+        let parsed = with_shell_item(&file, |item| !item.is_null());
+        std::fs::remove_file(file).unwrap();
+        parsed.unwrap();
+    }
+
+    #[test]
+    fn audio_details_use_the_tag_title_not_the_filename() {
+        use lofty::tag::{Accessor, Tag, TagExt, TagType};
+        let file = std::env::temp_dir().join(format!("windnote-{}.wav", fastrand::u64(..)));
+        std::fs::write(&file, silence(1)).unwrap();
+        let mut tag = Tag::new(TagType::RiffInfo);
+        tag.set_title("Recorded title".into());
+        tag.set_artist("Test artist".into());
+        tag.set_album("Test album".into());
+        tag.save_to_path(&file, lofty::config::WriteOptions::default())
+            .unwrap();
+        let info = inspect_audio(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(info.title.as_deref(), Some("Recorded title"));
+        assert_eq!(info.artist.as_deref(), Some("Test artist"));
+        assert_eq!(info.album.as_deref(), Some("Test album"));
+        assert!((info.duration - 1.0).abs() < 0.001);
+    }
+
+    #[test]
     fn wav_import_deduplicates_preserves_likes_and_leaves_original_intact() {
         let dir = std::env::temp_dir().join(format!("windnote-test-{}", fastrand::u64(..)));
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("歌手 - 静音.wav");
         let bytes = silence(1);
         std::fs::write(&file, &bytes).unwrap();
+        let info = inspect_audio(&file).unwrap();
+        assert_eq!(info.file_name, "歌手 - 静音.wav");
+        assert!(info.title.is_none() && info.artist.is_none());
+        assert_eq!(info.sample_rate, Some(8000));
+        assert_eq!(info.bit_depth, Some(16));
+        assert_eq!(info.bitrate, Some(128));
+        assert!(
+            !serde_json::to_string(&info)
+                .unwrap()
+                .contains("windnote-test-")
+        );
         let db = db();
         let first = db
             .scan(

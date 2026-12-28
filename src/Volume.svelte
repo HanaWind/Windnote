@@ -12,103 +12,141 @@
     if (value > 0) remembered = value;
     change(value <= 0 ? remembered : 0);
   }
+  function adjust(node: HTMLElement) {
+    let remainder = 0;
+    function wheel(event: WheelEvent) {
+      if (event.ctrlKey || !event.deltaY) return;
+      event.preventDefault();
+      remainder += event.deltaY * (event.deltaMode === 0 ? 0.05 : event.deltaMode === 1 ? 1.5 : 5);
+      const delta = Math.trunc(remainder);
+      if (!delta) return;
+      remainder -= delta;
+      const next = Math.max(0, Math.min(100, percent - delta));
+      if (next !== percent) change(next / 100);
+    }
+    node.addEventListener('wheel', wheel, { passive: false });
+    return () => node.removeEventListener('wheel', wheel);
+  }
 </script>
 
-{#snippet speakerIcon()}
-  {#if !percent}<VolumeX size={large ? 19 : 16} />{:else if percent < 50}<Volume1
-      size={large ? 19 : 16}
-    />{:else}<Volume2 size={large ? 19 : 16} />{/if}
-{/snippet}
-
-<div class={['volume', { large }]} style:--level={percent + '%'}>
+<div class={['volume', { large }]} {@attach adjust} style:--level={percent + '%'}>
   <button
-    class="speaker"
+    class="speaker icon"
     title={t(value ? 'mute' : 'unmute')}
     aria-label={t(value ? 'mute' : 'unmute')}
     onclick={toggle}
   >
-    {@render speakerIcon()}
+    {#if !percent}<VolumeX size={19} />{:else if percent < 50}<Volume1 size={19} />{:else}<Volume2
+        size={19}
+      />{/if}
   </button>
-  <div class="fill" aria-hidden="true"><span>{@render speakerIcon()}</span></div>
-  <input
-    aria-label={t('volume')}
-    title={percent + '%'}
-    type="range"
-    min="0"
-    max="100"
-    step="1"
-    value={percent}
-    oninput={(e) => change(Number(e.currentTarget.value) / 100)}
-  />
+  <div class="control">
+    <div class="rail"><i></i></div>
+    <input
+      aria-label={t('volume')}
+      title={percent + '%'}
+      type="range"
+      min="0"
+      max="100"
+      step="1"
+      value={percent}
+      oninput={(e) => change(Number(e.currentTarget.value) / 100)}
+    />
+  </div>
 </div>
 
 <style>
   .volume {
-    --h: 31px;
-    height: var(--h);
-    flex-shrink: 1;
-    min-width: 86px;
-    width: clamp(100px, 10.1vw, 158px);
-    position: relative;
-    border-radius: 44px;
-    background: var(--rail);
-    isolation: isolate;
     display: flex;
     align-items: center;
-    transition: transform var(--follow);
+    position: relative;
+    flex: none;
   }
-  .large {
-    --h: 40px;
-    width: 100%;
+  .control {
+    width: var(--volume-width, 110px);
+    padding: 0 13px;
+    height: 36px;
+    display: flex;
+    align-items: center;
+    position: relative;
   }
-  .fill {
+  .volume:not(.large) .control {
     position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
+    right: 100%;
+    border-radius: 30px;
+
+    opacity: 0;
+    transform: scaleX(0.12);
+    transform-origin: right;
+    pointer-events: none;
+    transition:
+      transform 240ms var(--ease),
+      opacity 150ms var(--ease);
+  }
+  .volume:not(.large):is(:hover, :has(:focus-visible), :has(input:active)) .control {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+  .volume:not(.large)::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: 40px;
+    background: var(--hover);
+    opacity: 0;
+    transition:
+      left 240ms var(--ease),
+      opacity 180ms ease;
+  }
+  .volume:not(.large):is(:hover, :has(:focus-visible), :has(input:active))::before {
+    left: calc(0px - var(--volume-width, 110px));
+    opacity: 1;
+  }
+  .volume:not(.large) .speaker:hover {
+    background: transparent;
+  }
+  .rail {
+    width: 100%;
+    height: 6px;
+    background: var(--rail);
+    border-radius: 12px;
+  }
+  i {
+    display: block;
     width: var(--level);
-    overflow: hidden;
-    z-index: 2;
     border-radius: inherit;
     background: var(--accent);
-    pointer-events: none;
-    transition: width 100ms var(--ease);
-  }
-  .volume:active .fill {
-    transition: none;
-  }
-  .fill span {
-    display: grid;
-    place-items: center;
-    width: var(--h);
-    height: var(--h);
-    color: var(--on);
-  }
-  .speaker {
-    border-radius: 50%;
-    width: var(--h);
-    height: var(--h);
-    color: var(--ink);
-    z-index: 1;
-  }
-  .speaker:focus-visible {
-    outline: none;
-  }
-  .speaker:hover {
-    background: #0001;
+    height: 100%;
+    transition: width 85ms linear;
   }
   input {
-    width: calc(100% - var(--h) + 9px);
-    height: 100%;
-    margin-left: -4px;
-    margin-right: -5px;
+    appearance: none;
+    position: absolute;
+    inset: 0 7px;
+    margin: 0;
     opacity: 0;
-    z-index: 0;
+    height: 100%;
+    width: calc(100% - 14px);
+    cursor: pointer;
   }
-  :global(:root:not([data-pointer])) .volume:has(:focus-visible) {
+  input::-webkit-slider-thumb {
+    appearance: none;
+    width: 12px;
+    height: 20px;
+  }
+  .control:has(input:active) i {
+    transition: none;
+  }
+  .control:has(input:focus-visible) {
     box-shadow: var(--selection-glow);
   }
-  .volume:has(input:hover) {
-    transform: scaleY(1.05);
+  .large {
+    width: 100%;
+    gap: 3px;
+  }
+  .large .control {
+    flex: 1;
   }
 </style>

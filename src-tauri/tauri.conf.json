@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Windnote",
-  "version": "0.3.0",
+  "version": "0.4.4",
   "identifier": "io.github.hanawind.windnote",
   "build": {
     "beforeDevCommand": "npm run dev",

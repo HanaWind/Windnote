@@ -1,10 +1,11 @@
 <script lang="ts">
+  import type { QQProfile } from './bridge';
   import { onMount } from 'svelte';
   import { ScanQrCode, RefreshCw, LoaderCircle } from '@lucide/svelte';
   import { api } from './bridge';
   import { t } from './i18n.svelte';
   import Modal from './Modal.svelte';
-  let { close, signedIn }: { close: () => void; signedIn: (name: string) => void } = $props();
+  let { close, signedIn }: { close: () => void; signedIn: (profile: QQProfile) => void } = $props();
   let box: HTMLDivElement;
   let loading = $state(true),
     failed = $state(false),
@@ -25,7 +26,7 @@
       if (status.signedIn) {
         stopped = true;
         authorized = true;
-        signedIn(status.name);
+        signedIn(status);
         return;
       }
       if (status.login) {
@@ -46,7 +47,7 @@
       if (!stopped) failed = true;
     } finally {
       checking = false;
-      if (!stopped && !failed) handle = window.setTimeout(check, loading ? 320 : 1050);
+      if (!stopped && !failed) handle = window.setTimeout(check, loading ? 180 : 650);
     }
   }
   async function start() {

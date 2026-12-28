@@ -94,6 +94,16 @@ pub enum Motion {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalOrder {
+    #[default]
+    Newest,
+    Oldest,
+    TitleAsc,
+    TitleDesc,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
@@ -102,6 +112,7 @@ pub struct Preferences {
     pub accent: Accent,
     pub motion: Motion,
     pub quality: Quality,
+    pub local_order: LocalOrder,
     pub min_seconds: u16,
     pub glass: bool,
     pub blur: u8,
@@ -116,6 +127,7 @@ impl Default for Preferences {
             accent: Accent::Space,
             motion: Motion::Fluid,
             quality: Quality::Standard,
+            local_order: LocalOrder::Newest,
             min_seconds: 0,
             glass: false,
             blur: 58,
@@ -136,12 +148,20 @@ impl Preferences {
             prefs.theme = Theme::System;
             prefs.glass = true;
         }
+        // M3 used to allow arbitrary thresholds. Round down so migration
+        // never silently excludes more tracks than the previous setting.
+        prefs.min_seconds = match prefs.min_seconds {
+            0..30 => 0,
+            30..60 => 30,
+            _ => 60,
+        };
         prefs.blur = prefs.blur.min(100);
         prefs
     }
 
     pub fn write(&self, db: &Database) -> Result<()> {
-        if self.min_seconds > 3600 || self.blur > 100 || self.theme == Theme::Glass {
+        if !matches!(self.min_seconds, 0 | 30 | 60) || self.blur > 100 || self.theme == Theme::Glass
+        {
             return Err("invalidSettings".into());
         }
         db.save(
@@ -156,6 +176,17 @@ pub fn preferences(db: State<'_, Database>) -> Preferences {
     Preferences::read(&db)
 }
 
+/// Preview the compositor value while dragging. Persist once on release.
+#[tauri::command]
+pub fn preview_blur(window: tauri::Window, amount: u8) {
+    #[cfg(windows)]
+    if window.label() == "main" {
+        crate::glass::set(&window, true, amount.min(100));
+    }
+    #[cfg(not(windows))]
+    let _ = (window, amount);
+}
+
 #[tauri::command]
 pub fn configure(window: tauri::Window, db: State<'_, Database>, value: Preferences) -> Result<()> {
     #[cfg(windows)]
@@ -165,6 +196,8 @@ pub fn configure(window: tauri::Window, db: State<'_, Database>, value: Preferen
     if (value.glass, value.blur) != (previous.glass, previous.blur) {
         crate::glass::set(&window, value.glass, value.blur);
     }
+    #[cfg(windows)]
+    crate::glass::transitions(&window, value.motion);
     Ok(())
 }
 
@@ -198,6 +231,8 @@ mod tests {
         assert_eq!(p.accent, Accent::Glow);
         assert_eq!(p.theme, Theme::System);
         assert_eq!(p.blur, 58);
+        assert_eq!(p.local_order, LocalOrder::Newest);
+        p.local_order = LocalOrder::TitleAsc;
         p.artwork = Artwork::Disc;
         p.blur = 101;
         assert!(p.write(&db).is_err());
@@ -205,6 +240,12 @@ mod tests {
         assert_eq!(p.motion, Motion::Fluid);
         p.write(&db).unwrap();
         assert_eq!(p, Preferences::read(&db));
+        p.min_seconds = 45;
+        assert!(p.write(&db).is_err());
+        db.save("preferences", r#"{"minSeconds":45}"#).unwrap();
+        assert_eq!(Preferences::read(&db).min_seconds, 30);
+        p.min_seconds = 60;
+        p.write(&db).unwrap();
         p.min_seconds = 3601;
         assert!(p.write(&db).is_err());
         assert_eq!(Preferences::read(&db).min_seconds, 60);

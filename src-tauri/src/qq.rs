@@ -1,5 +1,6 @@
 //! QQ Music is a separate trust domain. Only public catalogue metadata is
 //! requested by Rust. Tencent's own view handles sign-in and media playback.
+pub mod cache;
 mod catalog;
 pub mod download;
 mod favorites;
@@ -176,8 +177,9 @@ impl Registry {
         Ok(())
     }
     fn clear(&mut self) {
-        self.ids.clear();
-        self.songs.clear();
+        // Release the old account's allocation, but never reuse its IDs.
+        self.ids = HashMap::new();
+        self.songs = HashMap::new();
     }
 }
 
@@ -236,6 +238,8 @@ impl Service {
             client: Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(2)
+                .pool_idle_timeout(Duration::from_secs(25))
                 .connect_timeout(Duration::from_secs(6))
                 .timeout(Duration::from_secs(14))
                 .build()?,
@@ -300,8 +304,12 @@ pub async fn qq_query(
             }
         }
         _ if connected => session::browse(&app, &service, kind, keyword, page).await?,
-        Kind::Playlist => return Err("qqSignIn".into()),
-        _ => catalog::suggest(&service.client, kind, keyword).await?,
+        _ => match catalog::search(&service.client, kind, keyword, page).await {
+            Ok(p) => p,
+            Err(e) if page > 1 => return Err(e),
+            Err(_) if kind == Kind::Playlist => return Err("qqSignIn".into()),
+            Err(_) => catalog::suggest(&service.client, kind, keyword).await?,
+        },
     };
     if kind.songs() {
         service.register(&mut result.items)?

@@ -3,6 +3,8 @@
 mod desktop;
 #[cfg(windows)]
 mod glass;
+#[cfg(windows)]
+mod instance;
 mod library;
 mod player;
 mod preferences;
@@ -16,6 +18,13 @@ use tauri::{Emitter, Manager};
 
 fn main() {
     let mut context = tauri::generate_context!();
+    // Exclusivity must precede SQLite, the audio thread and the browser profile.
+    #[cfg(windows)]
+    let Some(_primary) =
+        instance::acquire(&context.config().identifier).expect("无法初始化 Windnote 实例")
+    else {
+        return;
+    };
     // Build the main view after opening SQLite, so upgrades can finish the
     // one-time migration from the original browser storage first.
     context.config_mut().app.windows[0].create = false;
@@ -25,6 +34,7 @@ fn main() {
         desktop::hide,
         preferences::preferences,
         preferences::configure,
+        preferences::preview_blur,
         preferences::bookmarks,
         preferences::save_bookmarks,
         library::library,
@@ -32,6 +42,8 @@ fn main() {
         library::cancel_scan,
         library::set_liked,
         library::cover,
+        library::audio_info,
+        library::reveal_file,
         library::lyrics,
         library::pin_song,
         library::create_playlist,
@@ -41,6 +53,8 @@ fn main() {
         player::player,
         qq::qq_query,
         qq::qq_sidebar_art,
+        qq::cache::qq_cache_size,
+        qq::cache::qq_clear_cache,
         qq::playback::qq_lyrics,
         qq::download::qq_download,
         qq::session::qq_login,
@@ -71,14 +85,11 @@ fn main() {
                 return;
             }
             #[cfg(windows)]
-            if matches!(
-                event,
-                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
-            ) {
+            if matches!(event, tauri::WindowEvent::ScaleFactorChanged { .. }) {
                 glass::resize();
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && window.app_handle().tray_by_id("windnote").is_some()
+                && desktop::ensure_tray(window.app_handle())
                 && desktop::hide(window.clone()).is_ok()
             {
                 api.prevent_close();

@@ -54,12 +54,15 @@ export type ListArt = { cover: string; description: string };
 export type Artwork = 'square' | 'disc';
 export type Motion = 'fluid' | 'calm' | 'off';
 export type Quality = 'standard' | 'hq' | 'sq';
+export const localOrders = ['titleAsc', 'titleDesc', 'newest', 'oldest'] as const;
+export type LocalOrder = (typeof localOrders)[number];
 export type Preferences = {
   language: Language;
   theme: Theme;
   accent: Accent;
   motion: Motion;
   quality: Quality;
+  localOrder: LocalOrder;
   minSeconds: number;
   glass: boolean;
   blur: number;
@@ -71,6 +74,7 @@ export const defaults: Preferences = {
   accent: 'space',
   motion: 'fluid',
   quality: 'standard',
+  localOrder: 'newest',
   minSeconds: 0,
   glass: false,
   blur: 58,
@@ -117,6 +121,7 @@ export type Song = {
 };
 export type Page = { items: Song[]; hasMore: boolean; name: string; limited: boolean; art?: ListArt };
 export type LibrarySync = {
+  likesIds?: string[];
   membership: Membership;
   name: string;
   avatar: string;
@@ -156,13 +161,22 @@ export function qualityEnabled(player: Playback, online: boolean, level: Quality
   return online && !player.buffering && player.availableQualities.includes(level);
 }
 export function sidebarLists(cloud: LibrarySync, bookmarks: Bookmark[]) {
+  const likes = new Set(cloud.likesIds);
   const links = new Map<string, { mid: string; title: string; art?: ListArt; artist?: string }>();
   for (const song of [...cloud.playlists, ...cloud.collected]) {
-    if (song.mid && !links.has(song.mid)) links.set(song.mid, song);
+    if (song.mid && !likes.has(song.mid) && !links.has(song.mid)) links.set(song.mid, song);
   }
   for (const item of bookmarks)
-    if (!links.has(item.id)) links.set(item.id, { mid: item.id, title: item.name });
+    if (!likes.has(item.id) && !links.has(item.id)) links.set(item.id, { mid: item.id, title: item.name });
   return Array.from(links.values());
+}
+export function sidebarGroups(cloud: LibrarySync, bookmarks: Bookmark[]) {
+  const ids = new Set(cloud.playlists.map((list) => list.mid));
+  const lists = sidebarLists(cloud, bookmarks);
+  return {
+    created: lists.filter((list) => ids.has(list.mid)),
+    saved: lists.filter((list) => !ids.has(list.mid)),
+  };
 }
 export function hasText(lines: { text: string }[]) {
   const marker =
@@ -203,6 +217,33 @@ export function asTrack(item: Song, liked: boolean): Track {
   return { ...item, hasCover: false, liked, accent: null };
 }
 
+// A provider may repeat the previous page instead of returning a final
+// empty one. Never loop on duplicates or mutate an object in the cache.
+export function combinePage(previous: Page | undefined, result: Page, page: number): Page {
+  const before = previous?.items ?? [];
+  const items = appendPage(before, result.items);
+  return {
+    ...result,
+    name: result.name || previous?.name || '',
+    art: previous?.art ?? result.art,
+    items,
+    hasMore: result.hasMore && page < 200 && items.length > before.length,
+  };
+}
+
+// Used by both track rows and portrait search results. Each new page can
+// trigger one request, and the manual control remains available on error.
+export function nearEnd(el: HTMLElement, load: () => void) {
+  const observer = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting)) load();
+    },
+    { rootMargin: '170px 0px', root: el.parentElement },
+  );
+  observer.observe(el);
+  return () => observer.disconnect();
+}
+
 export function appendPage(previous: Song[], items: Song[]) {
   const seen = new Set(previous.map((s) => s.mid));
   return previous.concat(
@@ -214,10 +255,21 @@ export function appendPage(previous: Song[], items: Song[]) {
   );
 }
 
+// The queue and catalogue need membership only. Materialize full cloud
+// tracks only when opening Favorites, even with a large synchronized library.
+export function favoriteMids(data: Library, cloud: Song[]) {
+  const ids = new Set<string>();
+  for (const item of data.tracks) if (item.liked && item.mid) ids.add(item.mid);
+  for (const item of cloud) ids.add(item.mid);
+  return ids;
+}
+
 export function mergedLikes(data: Library, cloud: Song[]) {
   const pinned = data.tracks.filter((t) => t.liked);
   const ids = new Set(pinned.map((t) => t.mid).filter(Boolean));
-  return [...cloud.filter((item) => !ids.has(item.mid)).map((item) => asTrack(item, true)), ...pinned];
+  const rows: Track[] = [];
+  for (const item of cloud) if (!ids.has(item.mid)) rows.push(asTrack(item, true));
+  return rows.concat(pinned);
 }
 
 export function catalogRequest(route: Route): { kind: Kind; keyword: string } | undefined {
@@ -276,10 +328,28 @@ export function activeLine(lines: Lyric[], position: number): number {
   return low - 1;
 }
 
-export function libraryView(data: Library, view: View, list: number | null, filter: string) {
+const byTitle = new Intl.Collator('zh-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
+
+export function libraryView(
+  data: Library,
+  view: View,
+  list: number | null,
+  filter: string,
+  order?: LocalOrder,
+) {
   let rows = data.tracks;
   if (view === 'likes') rows = rows.filter((t) => t.liked);
   if (view === 'local' || view === 'search') rows = rows.filter((t) => !t.mid);
+  if (view === 'local' && order) {
+    // Only sort the filtered copy. The database assigns increasing IDs on first
+    // import and keeps them when a rescan updates the metadata of an existing file.
+    if (order === 'oldest') rows.sort((a, b) => a.id - b.id);
+    else if (order === 'newest') rows.sort((a, b) => b.id - a.id);
+    else {
+      const direction = order === 'titleAsc' ? 1 : -1;
+      rows.sort((a, b) => direction * byTitle.compare(a.title, b.title) || a.id - b.id);
+    }
+  }
   if (view === 'playlist') {
     const map = new Map(rows.map((t) => [t.id, t]));
     rows = (data.playlists.find((p) => p.id === list)?.tracks || [])
@@ -298,4 +368,10 @@ export function visibleRange(count: number, scroll: number, height: number, row:
     start: Math.min(count, Math.max(0, lo - 5)),
     end: Math.min(count, lo + Math.ceil(height / row) + 6),
   };
+}
+
+// Virtualized rows include overscan. A mounted row can still be off screen.
+export function outsideViewport(index: number, top: number, height: number, row: number) {
+  if (index < 0 || height <= 0) return false;
+  return (index + 1) * row <= top || index * row >= top + height;
 }

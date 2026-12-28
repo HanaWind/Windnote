@@ -1,8 +1,7 @@
 <script lang="ts">
+  import { scrollList } from './scroll';
   import { untrack } from 'svelte';
   import {
-    Pin,
-    PinOff,
     FolderPlus,
     SearchX,
     Heart,
@@ -16,8 +15,6 @@
     UserRound,
     ChevronRight,
     ListMusic,
-    SlidersHorizontal,
-    LocateFixed,
   } from '@lucide/svelte';
   import { api } from './bridge';
   import { prefs, t, errorText, type Key } from './i18n.svelte';
@@ -26,9 +23,9 @@
     catalogRequest,
     asTrack,
     mergedLikes,
-    appendPage,
+    combinePage,
+    nearEnd,
     libraryView,
-    durationText,
     type Playback,
     type Route,
     type Library,
@@ -41,15 +38,17 @@
   import Charts from './Charts.svelte';
   import Segments from './Segments.svelte';
   import Tracks from './Tracks.svelte';
+  import TrackTotals from './TrackTotals.svelte';
   import Cover from './Cover.svelte';
-  import Modal from './Modal.svelte';
-  import DurationFilter from './DurationFilter.svelte';
-  import type { Bookmark, More } from './models';
+  import LocalSort from './LocalSort.svelte';
+  import type { More } from './models';
   import ListCover from './ListCover.svelte';
   let {
     route,
+    obscured,
     data,
     cloud,
+    likedIds,
     account,
     expired,
     p,
@@ -64,15 +63,13 @@
     sync,
     removeList,
     current,
-    bookmarks,
-    pinList,
   }: {
     expired: () => void;
-    bookmarks: Bookmark[];
-    pinList: (id: string, name: string) => void;
     route: Route;
+    obscured: boolean;
     data: Library;
     cloud: LibrarySync;
+    likedIds: ReadonlySet<string>;
     account: string;
     p: Playback;
     scanning: boolean;
@@ -87,27 +84,27 @@
     removeList: () => void;
     current?: Track;
   } = $props();
-  let remote = $state.raw<Page>({ items: [], name: '', hasMore: false, limited: false });
+  const empty: Page = { items: [], name: '', hasMore: false, limited: false };
+  let loaded = $state.raw<{ request: NonNullable<ReturnType<typeof catalogRequest>>; result: Page }>();
   let page = $state(0),
     loading = $state(false),
     issue = $state(''),
     instance = 0;
-  let list = $state<Tracks>();
-  let dialog = $state<'filter' | null>(null);
   let listKey = $derived(route.view === 'collection' && route.kind === 'detail' ? route.mid : '');
-  let pinned = $derived(bookmarks.some((item) => item.id === listKey));
   let req = $derived(catalogRequest(route));
+  // Invalidate the old result before rendering the new route. Album/singer
+  // cards use mid only, so interpreting them as song rows produces id=0
+  // collisions before the asynchronous load effect has had a chance to run.
+  let remote = $derived(loaded && loaded.request === req ? loaded.result : empty);
   let connected = $derived(!!account);
   let libraryId = $derived(route.view === 'playlist' ? route.id : null);
   let playlist = $derived(data.playlists.find((list) => list.id === libraryId));
-  let cloudIds = $derived(new Set(cloud.favorites.map((item) => item.mid)));
-  let likes = $derived(mergedLikes(data, cloud.favorites));
-  let likedIds = $derived(new Set(likes.map((item) => item.mid).filter(Boolean)));
   let rows = $derived.by(() => {
-    if (route.view === 'likes') return likes;
+    if (route.view === 'likes') return mergedLikes(data, cloud.favorites);
     if (req) return remote.items.map((item) => asTrack(item, likedIds.has(item.mid)));
+    if (route.view === 'local') return libraryView(data, 'local', null, '', prefs.localOrder);
     return libraryView(data, route.view, libraryId, route.view === 'search' ? route.q : '').map((item) =>
-      item.mid && cloudIds.has(item.mid) ? { ...item, liked: true } : item,
+      item.mid && !item.liked && likedIds.has(item.mid) ? { ...item, liked: true } : item,
     );
   });
   let portrait = $derived(route.view === 'search' && route.tab !== 'song' && route.tab !== 'local');
@@ -126,12 +123,15 @@
         return t(route.view);
     }
   });
-  let localFilter = $derived(prefs.minSeconds ? t('atLeast', { n: prefs.minSeconds }) : t('filterOff'));
-  let visible = $derived(!!current && rows.some((row) => row.id === current?.id));
+  // A locally saved QQ song and the same song in a remote list have different IDs.
+  let playingId = $derived.by(() => {
+    if (!current?.mid) return current?.id;
+    return rows.find((item) => item.mid === current?.mid)?.id;
+  });
   const searchTabs: SearchKind[] = ['song', 'album', 'singer', 'playlist', 'local'];
   $effect(() => {
     const target = req;
-    const signed = connected;
+    const signed = target?.kind === 'chart' ? false : connected;
     untrack(() => {
       if (target) void load(false, signed);
       else {
@@ -145,40 +145,33 @@
       instance++;
     };
   });
-  async function load(append = false, signed = !!account) {
+  async function load(append = false, signed = !!account, refresh = false) {
     const request = req;
-    if (!request) return;
+    if (!request || (append && (loading || !remote.hasMore))) return;
     const token = ++instance;
     issue = '';
     if (!append) {
       page = 0;
-      remote = { items: [], name: '', hasMore: false, limited: false };
-    }
-    if (!signed && request.kind === 'playlist') {
-      issue = 'qqSignIn';
-      loading = false;
-      return;
+      loaded = undefined;
     }
     loading = true;
-    const next = page + 1;
     try {
-      const result = await api.query(request.kind, request.keyword, next);
-      if (token !== instance) return;
-      if (append) {
-        const merged = appendPage(remote.items, result.items);
-        result.hasMore = result.hasMore && merged.length > remote.items.length;
-        result.items = merged;
-      }
+      const next = append ? page + 1 : 1;
+      const result = await api.query(request.kind, request.keyword, next, refresh);
+      if (token !== instance || request !== req) return;
+      loaded = { request, result: combinePage(append ? remote : undefined, result, next) };
       page = next;
-      remote = result;
     } catch (e) {
-      if (token === instance) {
+      if (token === instance && request === req) {
         issue = String(e);
         if (signed && issue === 'qqSignIn') expired();
       }
     } finally {
       if (token === instance) loading = false;
     }
+  }
+  function autoLoad() {
+    if (!issue && route.view === 'search') void load(true);
   }
   function openCollection(item: Song, kind: 'detail' | 'albumSongs' | 'singerSongs' = 'detail') {
     go({ view: 'collection', mid: item.mid, title: item.title, art: item.art, kind });
@@ -189,36 +182,25 @@
   let artwork = $derived(
     route.view === 'collection'
       ? {
-          cover: remote.art?.cover || route.art?.cover,
+          cover: route.art?.cover || remote.art?.cover,
           description: remote.art?.description || route.art?.description,
         }
       : undefined,
   );
 </script>
 
-{#if dialog === 'filter'}
-  <Modal title={t('filter')} close={() => (dialog = null)}>
-    <DurationFilter expanded />
-    <div class="bottom-actions">
-      <button class="pill" onclick={() => (dialog = null)}>{t('ok')}</button>
-      <button
-        class="pill main"
-        onclick={() => {
-          dialog = null;
-          addFolder();
-        }}
-      >
-        <FolderPlus size={16} />{t('scanNow')}
-      </button>
-    </div>
-  </Modal>
-{/if}
 {#snippet signIn()}
   <button class="pill main" onclick={login}><ScanQrCode size={16} />{t('login')}</button>
 {/snippet}
 {#snippet folder()}
-  <button class="pill main" onclick={addFolder} disabled={scanning}>
-    <FolderPlus size={16} />{t('addFolder')}
+  <button
+    class="icon"
+    title={t('addFolder')}
+    aria-label={t('addFolder')}
+    onclick={addFolder}
+    disabled={scanning}
+  >
+    <FolderPlus size={18} />
   </button>
 {/snippet}
 {#snippet collectionCard(item: Song, kind: 'detail' | 'albumSongs' | 'singerSongs' = 'detail')}
@@ -256,8 +238,8 @@
   </header>
   <Charts current={route.chart} select={(chart) => go({ view: 'home', chart })} />
 {/if}
-<header class={['flex', { home: route.view === 'home' }]}>
-  {#if listKey}<ListCover url={artwork?.cover} name={title} size={74} />{/if}
+<header class={['flex', { home: route.view === 'home', detail: !!listKey }]}>
+  {#if listKey}<ListCover url={artwork?.cover} fallback={remote.art?.cover} name={title} size={84} />{/if}
   <div class={['grow', 'heading', { inline: route.view === 'home' }]}>
     {#if route.view === 'home'}<h2 class="ellipsis">{title}</h2>
       {#if remote.name}<small>{t('updated', { date: remote.name.replaceAll('-', '.') })}</small>{/if}
@@ -267,60 +249,29 @@
           {artwork.description}
         </p>{/if}
       {#if route.view !== 'search' && rows.length}
-        <small>
-          {t('count', { count: rows.length })}{duration
-            ? '  ·  ' + durationText(duration, prefs.language)
-            : ''}
-        </small>
+        {#key route}<TrackTotals count={rows.length} seconds={duration} />{/key}
       {/if}
     {/if}
   </div>
   <div class="flex actions">
     {#if route.view === 'local'}
-      <button
-        class="pill filter"
-        title={t('filter')}
-        aria-label={t('filter') + ' · ' + localFilter}
-        onclick={() => (dialog = 'filter')}
-      >
-        <SlidersHorizontal size={15} />{localFilter}
-      </button>
+      <LocalSort />
       {#if rows.length}{@render folder()}{/if}
-    {:else if listKey}
-      <button
-        class="icon"
-        disabled={!pinned && (!page || loading)}
-        aria-label={t(pinned ? 'unpinList' : 'saveList')}
-        title={t(pinned ? 'unpinList' : 'saveList')}
-        onclick={() => pinList(listKey, title)}
-      >
-        {#if pinned}<PinOff size={17} />{:else}<Pin size={17} />{/if}
-      </button>
     {:else if route.view === 'playlist'}
       <button class="icon" title={t('deleteList')} aria-label={t('deleteList')} onclick={removeList}>
         <Trash2 size={17} />
       </button>
     {:else if route.view === 'likes' && account}
-      <button class="pill" disabled={syncing} onclick={sync}>
-        <RefreshCw size={15} class={syncing ? 'loader' : ''} />{t('sync')}
+      <button class="icon" title={t('sync')} aria-label={t('sync')} disabled={syncing} onclick={sync}>
+        <RefreshCw size={17} class={syncing ? 'loader' : ''} />
       </button>
     {/if}
-    {#if visible && current && !portrait}
-      <button
-        class="icon"
-        title={t('focusPlaying')}
-        aria-label={t('focusPlaying')}
-        onclick={() => list?.show(current?.id)}
-      >
-        <LocateFixed size={17} />
-      </button>
-    {/if}
-    {#if req && route.view !== 'search'}<button
+    {#if req && !listKey && route.view !== 'search'}<button
         class="icon"
         title={t('refresh')}
         aria-label={t('refresh')}
         disabled={loading}
-        onclick={() => load()}
+        onclick={() => load(false, connected, true)}
       >
         <RefreshCw size={16} class={loading ? 'loader' : ''} />
       </button>{/if}
@@ -332,19 +283,19 @@
     <Segments label={t('search')} value={route.tab} options={searchTabs} onchange={searchTab} />
   </div>
 {/if}
-{#if issue && page === 0}
-  <div class="empty" in:reveal>
+{#if issue && !rows.length}
+  <div class="empty" {@attach scrollList} in:reveal>
     <span class="illus"><CloudOff /></span><strong>{errorText(issue)}</strong>
     {#if issue === 'qqSignIn'}{@render signIn()}{:else}<button class="pill" onclick={() => load()}>
         <RefreshCw size={15} />{t('tryAgain')}
       </button>{/if}
   </div>
-{:else if loading && page === 0}
+{:else if loading && !rows.length}
   <div class="skeleton" role="status" aria-label={t('loading')}>
     {#each [1, 2, 3, 4, 5, 6, 7] as n}<div style:--n={n}><i></i><i></i><i></i><i></i></div>{/each}
   </div>
 {:else if !rows.length}
-  <div class="empty" in:reveal>
+  <div class="empty" {@attach scrollList} in:reveal>
     {#if route.view === 'local'}
       <span class="illus"><FolderPlus /></span>
       <h2>{t('emptyLocal')}</h2>
@@ -375,7 +326,7 @@
     {/if}
   </div>
 {:else if portrait}
-  <div class="results" in:reveal>
+  <div class="results" {@attach scrollList} in:reveal>
     <div class="collections">
       {#each remote.items as item (item.mid)}
         {@render collectionCard(
@@ -388,18 +339,24 @@
         )}
       {/each}
     </div>
-    {#if remote.hasMore}<button class="pill load" disabled={loading} onclick={() => load(true)}>
-        {t('loadMore')}
-      </button>{/if}
+    {#if remote.hasMore}{#key page}
+        <button
+          class="pill load"
+          {@attach (el) => nearEnd(el, autoLoad)}
+          disabled={loading}
+          onclick={() => load(true)}
+        >
+          {t(loading ? 'loading' : 'loadMore')}
+        </button>
+      {/key}{/if}
   </div>
 {:else}
-  {#key route}
+  {#key route.view === 'local' ? prefs.localOrder : route}
     <div class="tracks-wrapper" in:reveal={{ dy: 8, duration: 320, scale: 1 }}>
       <Tracks
-        bind:this={list}
         {rows}
-        current={current?.id}
-        playing={p.playing}
+        current={playingId}
+        playing={p.playing && !obscured}
         buffering={p.buffering}
         play={(item) => play(item, rows)}
         {favorite}
@@ -407,14 +364,38 @@
         membership={cloud.membership}
         hasMore={!!req && remote.hasMore}
         {loading}
+        autoLoad={route.view === 'search' ? autoLoad : undefined}
         load={() => load(true)}
       />
     </div>
   {/key}
 {/if}
-{#if issue && page > 0}<small class="danger">{errorText(issue)}</small>{/if}
+{#if issue && rows.length}<small class="danger">{errorText(issue)}</small>{/if}
 
 <style>
+  /* Reserve cover, title, a single description line and duration before the
+     metadata arrives. The first track and actions stay put during hydration. */
+  .detail {
+    height: 84px;
+    gap: 16px;
+  }
+  .detail .heading {
+    display: grid;
+    height: 84px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 34px 20px 18px;
+    align-content: center;
+    align-items: center;
+  }
+  .detail .heading :global(small) {
+    grid-row: 3;
+  }
+  .detail .description {
+    display: block;
+    margin: 0;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .description {
     display: -webkit-box;
     -webkit-box-orient: vertical;
@@ -426,13 +407,6 @@
     line-height: 1.55;
     overflow: hidden;
     user-select: text;
-  }
-
-  .bottom-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 9px;
-    margin-top: 20px;
   }
 
   header {
@@ -458,7 +432,7 @@
     align-items: baseline;
     gap: 12px;
   }
-  .heading small {
+  .heading :global(small) {
     color: var(--soft);
     white-space: nowrap;
   }
@@ -614,9 +588,6 @@
   @media (max-width: 900px) {
     .actions {
       gap: 3px;
-    }
-    .filter {
-      padding-inline: 12px;
     }
   }
 </style>

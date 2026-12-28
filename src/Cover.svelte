@@ -1,52 +1,33 @@
 <script lang="ts">
-  import { api } from './bridge';
+  import Artwork from './Artwork.svelte';
   import type { Track } from './models';
   import logo from '../src-tauri/icons/windnote.svg';
-  let { track, size = 42 }: { track?: Track; size?: number } = $props();
-  let url = $state('');
+  let {
+    track,
+    size = 42,
+    immediate = false,
+  }: {
+    track?: Track;
+    size?: number;
+    immediate?: boolean;
+  } = $props();
+  let source = $derived.by(() => {
+    if (track?.hasCover) return track.id;
+    if (track?.albumMid && /^[A-Za-z0-9]{1,64}$/.test(track.albumMid)) {
+      const pixels = size > 130 ? 500 : 150;
+      return `https://y.gtimg.cn/music/photo_new/T002R${pixels}x${pixels}M000${track.albumMid}.jpg`;
+    }
+  });
   let hue = $derived(
     Array.from(track?.album || track?.title || 'W').reduce((n, c) => (7 * n + c.charCodeAt(0)) % 360, 0),
   );
-  $effect(() => {
-    const item = track;
-    let stopped = false;
-    url = '';
-    if (item?.hasCover) {
-      api
-        .cover(item.id)
-        .then((src) => {
-          if (!stopped) url = src;
-        })
-        .catch(() => {});
-    } else if (item?.albumMid && /^[A-Za-z0-9]{1,64}$/.test(item.albumMid)) {
-      url =
-        'https://y.gtimg.cn/music/photo_new/T002R' +
-        (size > 130 ? '500x500' : '150x150') +
-        'M000' +
-        item.albumMid +
-        '.jpg';
-    }
-    return () => {
-      stopped = true;
-    };
-  });
 </script>
 
 <div class={['cover', { idle: !track }]} style:--size={size + 'px'} style:--hue={hue} aria-hidden="true">
-  {#if url}
-    <img
-      src={url}
-      alt=""
-      referrerpolicy="no-referrer"
-      draggable="false"
-      onerror={() => {
-        url = '';
-      }}
-    />
-  {:else}
+  <Artwork {source} {immediate}>
     <div class="record"><i></i></div>
     {#if !track}<img class="logo" src={logo} alt="" />{/if}
-  {/if}
+  </Artwork>
 </div>
 
 <style>

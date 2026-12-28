@@ -37,7 +37,10 @@ fn report_ui(operation: &Value, raw: &str) {
         return;
     }
     let op = match operation["op"].as_str() {
-        Some(op @ ("login" | "account" | "tab" | "read" | "start" | "landing" | "poll")) => op,
+        Some(
+            op @ ("login" | "account" | "tab" | "read" | "start" | "landing" | "poll" | "inspect"
+            | "hoverQuality" | "selectQuality"),
+        ) => op,
         _ => return,
     };
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
@@ -48,6 +51,17 @@ fn report_ui(operation: &Value, raw: &str) {
         return;
     }
     let flag = |key: &str| value[key].as_bool().unwrap_or(false);
+    if matches!(op, "inspect" | "hoverQuality" | "selectQuality") {
+        eprintln!(
+            "transport {op} control={} listed={} options={} reported={} selected={}",
+            flag("canInspect"),
+            flag("listed"),
+            value["options"].as_array().is_some_and(|v| !v.is_empty()),
+            value["actual"].is_string(),
+            flag("selected")
+        );
+        return;
+    }
     let rows = value["items"]
         .as_array()
         .is_some_and(|items| !items.is_empty());
@@ -87,7 +101,6 @@ pub struct Account {
     ready: bool,
     pub signed_in: bool,
     pub name: String,
-    #[serde(skip_serializing)]
     avatar: String,
     login: bool,
     guest: bool,
@@ -112,6 +125,7 @@ struct Content {
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudLibrary {
+    likes_ids: Vec<String>,
     membership: Membership,
     name: String,
     avatar: String,
@@ -162,9 +176,26 @@ pub(super) async fn evaluate<T: DeserializeOwned>(
     if !allowed(&view.url().map_err(|_| "qqUnavailable")?) {
         return Err("qqUnavailable".into());
     }
-    let script = script.trim().trim_end_matches(';');
+    // Reuse the compiled adapter within the current document. A navigation
+    // drops the entry automatically. Never put credentials or IPC here.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    script.hash(&mut hash);
+    let key = format!("Symbol.for('windnote.adapter.{:x}')", hash.finish());
+    let probe =
+        format!("typeof window[{key}]==='function'?window[{key}]({request}):'windnote-install'");
+    let mut raw = run_script(view, probe).await?;
+    if raw == r#""windnote-install""# {
+        let script = script.trim().trim_end_matches(';');
+        raw = run_script(view, format!("(window[{key}]=({script}))({request})")).await?;
+    }
+    report_ui(&request, &raw);
+    serde_json::from_str(&raw).map_err(|_| "qqFormat".into())
+}
+
+async fn run_script(view: &Webview, code: String) -> Result<String> {
     let (tx, mut rx) = mpsc::channel(1);
-    view.eval_with_callback(format!("({script})({request})"), move |data| {
+    view.eval_with_callback(code, move |data| {
         let _ = tx.try_send(data);
     })
     .map_err(|_| "qqUnavailable")?;
@@ -175,8 +206,58 @@ pub(super) async fn evaluate<T: DeserializeOwned>(
     if raw.len() > 4_000_000 {
         return Err("qqLimit".into());
     }
-    report_ui(&request, &raw);
-    serde_json::from_str(&raw).map_err(|_| "qqFormat".into())
+    Ok(raw)
+}
+
+// Hidden transport and catalogue views never display artwork. Leave the
+// consent UI, media, documents and provider API requests completely alone.
+pub(super) fn suppress_art(view: &Webview) {
+    #[cfg(windows)]
+    {
+        use webview2_com::{
+            Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT as FONT,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE as IMAGE,
+            },
+            WebResourceRequestedEventHandler,
+        };
+        use windows::core::w;
+        // SAFETY: register on the owning UI thread. The handler holds only
+        // the environment, not the controller or webview, to avoid a cycle.
+        let _ = view.with_webview(|wv| unsafe {
+            let Ok(browser) = wv.controller().CoreWebView2() else {
+                return;
+            };
+            let env = wv.environment();
+            let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut kind = Default::default();
+                    args.ResourceContext(&mut kind)?;
+                    if kind == IMAGE || kind == FONT {
+                        let empty = env.CreateWebResourceResponse(
+                            None,
+                            204,
+                            w!("No Content"),
+                            w!("Cache-Control: no-store"),
+                        )?;
+                        args.SetResponse(&empty)?;
+                    }
+                }
+                Ok(())
+            }));
+            let mut token = 0;
+            if browser
+                .add_WebResourceRequested(&handler, &mut token)
+                .is_ok()
+            {
+                for kind in [IMAGE, FONT] {
+                    let _ = browser.AddWebResourceRequestedFilter(w!("https://*"), kind);
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = view;
 }
 
 fn panel(app: &AppHandle, label: &'static str, target: Url) -> Result<Webview> {
@@ -204,6 +285,10 @@ fn panel(app: &AppHandle, label: &'static str, target: Url) -> Result<Webview> {
         )
         .map_err(|_| "qqUnavailable")?;
     view.hide().map_err(|_| "qqUnavailable")?;
+    if label == CATALOG {
+        suppress_art(&view);
+        crate::desktop::webview_memory(&view, true);
+    }
     Ok(view)
 }
 
@@ -276,7 +361,7 @@ pub async fn qq_login_status(
 ) -> Result<Account> {
     let _lock = service.auth.lock().await;
     let view = app.get_webview(LOGIN).ok_or("qqClosed")?;
-    let Ok(snapshot) = evaluate::<Account>(&view, PANEL, json!({"op":"login"})).await else {
+    let Ok(mut snapshot) = evaluate::<Account>(&view, PANEL, json!({"op":"login"})).await else {
         let _ = view.hide();
         return Ok(Account::default());
     };
@@ -285,6 +370,7 @@ pub async fn qq_login_status(
         return Ok(Account::default());
     }
     if snapshot.signed_in {
+        snapshot.avatar = super::favorites::avatar(&snapshot.avatar).unwrap_or_default();
         park_profile(&view)?;
         signed(&app, &service, true)?;
         return Ok(snapshot);
@@ -313,6 +399,7 @@ pub async fn qq_login_status(
     } else {
         let _ = view.hide();
     }
+    snapshot.avatar.clear();
     Ok(snapshot)
 }
 
@@ -326,12 +413,12 @@ pub async fn qq_close_login(app: AppHandle, service: State<'_, Service>) -> Resu
 }
 
 #[tauri::command]
-pub async fn qq_resume(app: AppHandle, service: State<'_, Service>) -> Result<bool> {
+pub async fn qq_resume(app: AppHandle, service: State<'_, Service>) -> Result<Option<Account>> {
     let _lock = service.auth.lock().await;
     if app.state::<Database>().setting(SIGNED)?.as_deref() != Some("1") {
-        return Ok(false);
+        return Ok(None);
     }
-    let ac = service
+    let mut ac = service
         .profile
         .run(async {
             let result = wait_account(&login_view(&app)?).await;
@@ -344,8 +431,10 @@ pub async fn qq_resume(app: AppHandle, service: State<'_, Service>) -> Result<bo
     signed(&app, &service, ac.signed_in)?;
     if !ac.signed_in {
         close(&app, LOGIN);
+        return Ok(None);
     }
-    Ok(ac.signed_in)
+    ac.avatar = super::favorites::avatar(&ac.avatar).unwrap_or_default();
+    Ok(Some(ac))
 }
 
 #[tauri::command]
@@ -392,7 +481,7 @@ async fn wait_account(view: &Webview) -> Result<Account> {
                 guest_since = None;
             }
         }
-        sleep(Duration::from_millis(260)).await;
+        sleep(Duration::from_millis(160)).await;
     }
     Err("qqNetwork".into())
 }
@@ -400,7 +489,7 @@ async fn wait_account(view: &Webview) -> Result<Account> {
 async fn activate(v: &Webview, tab: &str) -> Result<bool> {
     let ok: bool = evaluate(v, PANEL, json!({"op":"tab","key":tab})).await?;
     if ok {
-        sleep(Duration::from_millis(350)).await
+        sleep(Duration::from_millis(160)).await
     }
     Ok(ok)
 }
@@ -414,7 +503,14 @@ async fn content(
     let start = Instant::now();
     let mut last = None;
     while start.elapsed() < Duration::from_secs(15) {
-        sleep(Duration::from_millis(260)).await;
+        sleep(Duration::from_millis(
+            if start.elapsed() < Duration::from_secs(1) {
+                90
+            } else {
+                240
+            },
+        ))
+        .await;
         let Ok(c) = evaluate::<Content>(v, PANEL, json!({"op":"read","kind":kind})).await else {
             continue;
         };
@@ -488,16 +584,18 @@ async fn collect(view: &Webview, kind: Kind) -> Result<(Vec<Song>, bool)> {
     Ok((out, limited))
 }
 
-async fn load_library(v: &Webview, service: &Service) -> Result<CloudLibrary> {
+async fn load_library(v: &Webview, service: &Service, sequence: u64) -> Result<CloudLibrary> {
     let user = wait_account(v).await?;
     if !user.signed_in {
         return Err("qqSignIn".into());
     }
     let mut out = CloudLibrary {
         name: user.name,
+        avatar: super::favorites::avatar(&user.avatar).unwrap_or_default(),
         membership: user.membership,
         ..Default::default()
     };
+    crate::desktop::webview_memory(v, true);
     let _ = activate(v, "favorites").await?;
     let _ = activate(v, "song").await?;
     let (preview, partial) = collect(v, Kind::Song).await?;
@@ -508,43 +606,69 @@ async fn load_library(v: &Webview, service: &Service) -> Result<CloudLibrary> {
         if !profile.name.is_empty() {
             out.name = profile.name;
         }
-        out.avatar = super::favorites::avatar(&profile.avatar).unwrap_or_default();
+        if let Some(url) = super::favorites::avatar(&profile.avatar) {
+            out.avatar = url;
+        }
         if profile.membership != Membership::Unknown {
             out.membership = profile.membership;
         }
     }
-    // QQ currently uses either a nested playlist tab under favourites or
-    // a dedicated "collected" tab. Read only rendered collections.
-    if activate(v, "collected").await? || activate(v, "playlist").await? {
-        let (lists, partial) = collect(v, Kind::Playlist).await?;
-        out.collected = lists;
-        out.limited |= partial;
-    } else {
-        out.limited = true
-    }
-    if activate(v, "created").await? {
-        let (lists, partial) = collect(v, Kind::Playlist).await?;
-        out.playlists = lists;
-        out.limited |= partial;
-    } else {
-        out.limited = true
-    }
-    let mut result =
-        super::favorites::load(v, preview, partial, out.playlists.first(), &out.name).await;
-    for item in out.playlists.iter_mut().chain(&mut out.collected) {
-        if let Some(art) = &mut item.art {
-            art.sanitize();
+
+    let publish = |batch: &super::favorites::Favorites| {
+        if !service.account.load(Ordering::Acquire) {
+            return;
         }
-        if let Some(extra) = result.artwork.remove(&item.mid) {
-            let art = item.art.get_or_insert_with(Default::default);
-            if !extra.cover.is_empty() {
-                art.cover = extra.cover;
-            }
-            if !extra.description.is_empty() {
-                art.description = extra.description;
-            }
+        let mut sample = batch.items.clone();
+        if service.register(&mut sample).is_err() {
+            return;
         }
+        use tauri::Emitter;
+        let _ = v.app_handle().emit_to(
+            tauri::EventTarget::webview("main"),
+            "qq-preview",
+            json!({
+                "sequence":sequence, "name":batch.name, "avatar":batch.avatar,
+                "membership":batch.membership, "favorites":sample, "total":batch.total
+            }),
+        );
+    };
+    // Tab selection mutates the shared DOM, so keep the two list reads
+    // ordered but overlap both with independent, authenticated paging.
+    let pages = super::favorites::load(v, preview.clone(), partial, None, &out.name, publish);
+    let playlists = async {
+        // QQ currently uses either a nested playlist tab under favourites or
+        // a dedicated "collected" tab. Read only rendered collections.
+        if activate(v, "collected").await? || activate(v, "playlist").await? {
+            let (lists, partial) = collect(v, Kind::Playlist).await?;
+            out.collected = lists;
+            out.limited |= partial;
+        } else {
+            out.limited = true
+        }
+        if activate(v, "created").await? {
+            let (lists, partial) = collect(v, Kind::Playlist).await?;
+            out.playlists = lists;
+            out.limited |= partial;
+        } else {
+            out.limited = true
+        }
+
+        Ok::<(), String>(())
+    };
+    let (mut result, lists) = futures_util::future::join(pages, playlists).await;
+    if let Err(err) = lists {
+        if err == "qqSignIn" {
+            return Err(err);
+        }
+        out.limited = true;
     }
+    // Some accounts need an owner's playlist to identify their directory.
+    if !result.verified
+        && let Some(owner) = out.playlists.first()
+    {
+        result = super::favorites::load(v, preview, partial, Some(owner), &out.name, publish).await;
+    }
+    merge_lists(&mut out, &mut result);
     if result.membership != Membership::Unknown {
         out.membership = result.membership;
     }
@@ -574,8 +698,62 @@ async fn load_library(v: &Webview, service: &Service) -> Result<CloudLibrary> {
     Ok(out)
 }
 
+fn merge_lists(out: &mut CloudLibrary, result: &mut super::favorites::Favorites) {
+    // Prefer complete provider summaries. The DOM may still contain the
+    // previous tab while the selected profile section is hydrating.
+    let mut ids = std::collections::HashSet::new();
+    let saved_ids: std::collections::HashSet<_> =
+        result.saved.iter().map(|s| s.mid.clone()).collect();
+    out.playlists.retain(|s| !saved_ids.contains(&s.mid));
+    out.playlists.append(&mut result.created);
+    out.collected.append(&mut result.saved);
+    // A provider directory number is not a playlist id. Exclude the real id(s)
+    // of directory 201 even if the DOM rendered the list on another tab.
+    // A title match is only a fallback when both sources lack directory ids.
+    if result.likes_ids.is_empty() {
+        for row in &out.playlists {
+            if row.title.trim() == "我喜欢"
+                && !result.user_directories.contains(&row.mid)
+                && let Ok(id) = row.mid.parse::<u64>()
+                && id > 0
+            {
+                result.likes_ids.insert(row.mid.clone());
+                break;
+            }
+        }
+    }
+    out.likes_ids = result.likes_ids.iter().cloned().collect();
+    out.likes_ids.sort();
+    out.limited |= result.lists_limited;
+    for group in [&mut out.playlists, &mut out.collected] {
+        group.retain(|s| {
+            !result.likes_ids.contains(&s.mid)
+                && s.mid.parse::<u64>().is_ok_and(|id| id > 0)
+                && ids.insert(s.mid.clone())
+        });
+    }
+    for item in out.playlists.iter_mut().chain(&mut out.collected) {
+        if let Some(art) = &mut item.art {
+            art.sanitize();
+        }
+        if let Some(extra) = result.artwork.remove(&item.mid) {
+            let art = item.art.get_or_insert_with(Default::default);
+            if !extra.cover.is_empty() {
+                art.cover = extra.cover;
+            }
+            if !extra.description.is_empty() {
+                art.description = extra.description;
+            }
+        }
+    }
+}
+
 #[tauri::command]
-pub async fn qq_sync(app: AppHandle, service: State<'_, Service>) -> Result<CloudLibrary> {
+pub async fn qq_sync(
+    app: AppHandle,
+    sequence: u64,
+    service: State<'_, Service>,
+) -> Result<CloudLibrary> {
     let result = service
         .profile
         .run(async {
@@ -583,9 +761,12 @@ pub async fn qq_sync(app: AppHandle, service: State<'_, Service>) -> Result<Clou
                 return Err("qqSignIn".into());
             }
             let profile = Scoped(login_view(&app)?);
-            timeout(Duration::from_secs(120), load_library(&profile.0, &service))
-                .await
-                .map_err(|_| "qqNetwork")?
+            timeout(
+                Duration::from_secs(120),
+                load_library(&profile.0, &service, sequence),
+            )
+            .await
+            .map_err(|_| "qqNetwork")?
         })
         .await;
     if result.as_ref().is_err_and(|e| e == "qqSignIn") {
@@ -642,22 +823,48 @@ async fn browse_page(
     keyword: &str,
     page: u16,
 ) -> Result<Page> {
+    // Keep the metadata request and its signed-in fallback in the same
+    // cancellable operation, so a late response cannot abort the next tab.
+    if matches!(
+        kind,
+        Kind::Song | Kind::Singer | Kind::Album | Kind::Playlist
+    ) && let Ok(result) = super::catalog::search(&service.client, kind, keyword, page).await
+    {
+        return Ok(result);
+    }
     let catalog = Scoped(panel(app, CATALOG, target(kind, keyword)?)?);
     let view = &catalog.0;
     let mut c = content(view, Kind::Song, None, false).await?;
-    if !kind.songs() {
+    if kind == Kind::Song && c.available.iter().any(|tab| tab == "song") {
+        // The default search surface may only be a composite preview.
+        if activate(view, "song").await? {
+            c = content(view, kind, None, false).await?;
+        }
+    } else if !kind.songs() {
         let tab = match kind {
             Kind::Playlist => "playlist",
             Kind::Album => "album",
             _ => "singer",
         };
         if !c.available.iter().any(|x| x == tab) || !activate(view, tab).await? {
+            if page > 1 || kind == Kind::Playlist {
+                return Err("qqUnavailable".into());
+            }
             return super::catalog::suggest(&service.client, kind, keyword).await;
         }
         c = content(view, kind, None, false).await?;
     }
-    for _ in 1..page {
-        c = next(view, kind, &c).await?
+    // A numbered pager can jump straight to the requested page. If only
+    // "next" is available, keep the ordered, verified DOM fallback.
+    if page > 2
+        && let Some(first) = c.items.first()
+        && evaluate::<bool>(view, PANEL, json!({"op":"jumpPage","page":page})).await?
+    {
+        c = content(view, kind, Some((&first.mid, page)), false).await?;
+    } else {
+        for _ in 1..page {
+            c = next(view, kind, &c).await?;
+        }
     }
     Ok(Page {
         items: c.items,
@@ -671,6 +878,76 @@ async fn browse_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn system_likes_are_removed_after_dom_and_directory_merge() {
+        let row = |mid: &str, title: &str| Song {
+            mid: mid.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        for identified in [false, true] {
+            let mut cloud = CloudLibrary {
+                playlists: vec![
+                    row("501", "我喜欢"),
+                    row("500", " 我喜欢 "),
+                    row("502", "我喜欢听"),
+                    row("503", "本地上传"),
+                ],
+                collected: vec![row("504", "我喜欢")],
+                ..Default::default()
+            };
+            let mut profile = super::super::favorites::Favorites::default();
+            profile.user_directories.insert("501".into());
+            if identified {
+                profile.likes_ids.insert("500".into());
+                cloud.playlists[1].title = "Likes".into();
+            }
+            merge_lists(&mut cloud, &mut profile);
+            assert_eq!(cloud.likes_ids, ["500"]);
+            assert_eq!(
+                cloud
+                    .playlists
+                    .iter()
+                    .map(|s| s.mid.as_str())
+                    .collect::<Vec<_>>(),
+                ["501", "502", "503"]
+            );
+            assert_eq!(cloud.collected.len(), 1);
+        }
+    }
+    #[test]
+    fn profile_summaries_restore_hidden_rows_and_separate_stale_rendered_tabs() {
+        let row = |id: &str| Song {
+            mid: id.into(),
+            title: "Test".into(),
+            ..Default::default()
+        };
+        let mut cloud = CloudLibrary {
+            playlists: vec![row("11"), row("13")],
+            collected: vec![row("11"), row("13")],
+            ..Default::default()
+        };
+        let mut profile = super::super::favorites::Favorites::default();
+        profile.created.push(row("12"));
+        profile.saved.extend([row("13"), row("14")]);
+        merge_lists(&mut cloud, &mut profile);
+        assert_eq!(
+            cloud
+                .playlists
+                .iter()
+                .map(|s| s.mid.as_str())
+                .collect::<Vec<_>>(),
+            ["11", "12"]
+        );
+        assert_eq!(
+            cloud
+                .collected
+                .iter()
+                .map(|s| s.mid.as_str())
+                .collect::<Vec<_>>(),
+            ["13", "14"]
+        );
+    }
     #[test]
     fn only_provider_pages_are_allowed() {
         for input in [
